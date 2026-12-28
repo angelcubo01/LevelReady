@@ -1,0 +1,40 @@
+{
+  "name": "levelready",
+  "version": "1.0.0",
+  "description": "Practise for Cambridge B1 Preliminary, B2 First and C1 Advanced with timed mock exams, AI speaking partners, listening audio and personalised feedback. Save exams locally and try all four papers without an API key.",
+  "scripts": {
+    "dev": "next dev --hostname 127.0.0.1",
+    "build": "next build",
+    "start": "next start --hostname 127.0.0.1",
+    "typecheck": "tsc --noEmit",
+    "test": "node --import tsx --test tests/*.test.ts",
+    "test:e2e": "playwright test",
+    "demo:audio": "tsx scripts/demo-audio.ts",
+    "backup:migration": "tsx scripts/backup-migration.ts",
+    "migrate:legacy": "node --import tsx scripts/migrate-legacy.ts",
+    "init:platform": "node --import tsx scripts/init-platform.ts"
+  },
+  "type": "module",
+  "dependencies": {
+    "lucide-react": "^1.96.0",
+    "next": "^16.5.3",
+    "openai": "^7.82.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "ws": "^8.23.4",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.66.1",
+    "@types/node": "^26.6.12",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "@types/ws": "^8.18.2",
+    "tsx": "^4.23.16",
+    "typescript": "^7.1.2"
+  },
+  "private": true,
+  "engines": {
+    "node": ">=24.12"
+  }
+}

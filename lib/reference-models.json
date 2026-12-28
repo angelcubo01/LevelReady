@@ -1,0 +1,18 @@
+[
+  {"id":"gpt-6-luna","jobs":["text","reviewer"],"text":{"input":0.1,"cached":0.01,"output":0.5},"image":{},"audio":{},"reasoning":true,"speech":false,"date":"2026-12-26"},
+  {"id":"gpt-6.1-terra","jobs":["text","reviewer"],"text":{"input":1,"cached":0.05,"output":5},"image":{},"audio":{},"reasoning":true,"speech":false,"date":"2026-12-26"},
+  {"id":"gpt-6.2-sol","jobs":["text","reviewer"],"text":{"input":2,"cached":0.1,"output":10},"image":{},"audio":{},"reasoning":true,"speech":false,"date":"2026-12-26"},
+  {"id":"gpt-6.3-astra","jobs":["text","reviewer","audioReview"],"text":{"input":8,"cached":0.4,"output":40},"image":{},"audio":{},"reasoning":true,"speech":false,"date":"2026-12-26"},
+  {"id":"gpt-6.2-astra","jobs":["text","reviewer"],"text":{"input":8,"cached":0.4,"output":40},"image":{},"audio":{},"reasoning":true,"speech":false,"date":"2026-12-26"},
+  {"id":"gpt-5.4-mini","jobs":["text","reviewer"],"text":{"input":0.75,"cached":0.075,"output":4.5},"image":{},"audio":{},"reasoning":true,"speech":false,"date":"2026-12-26"},
+  {"id":"gpt-5-mini","jobs":["text","reviewer"],"text":{"input":0.25,"cached":0.025,"output":2},"image":{},"audio":{},"reasoning":true,"speech":false,"date":"2026-12-26"},
+  {"id":"gpt-4.1-mini","jobs":["text","reviewer"],"text":{"input":0.4,"cached":0.1,"output":1.6},"image":{},"audio":{},"reasoning":false,"speech":false,"date":"2026-12-26"},
+  {"id":"gpt-realtime-2.1-mini","jobs":["realtime","synthesis"],"text":{"input":0.6,"cached":0.06,"output":2.4},"image":{"input":0.8,"cached":0.08},"audio":{"input":10,"cached":0.3,"output":20},"reasoning":true,"speech":false,"date":"2026-12-26"},
+  {"id":"gpt-realtime-2.1","jobs":["realtime","synthesis"],"text":{"input":4,"cached":0.4,"output":24},"image":{"input":5,"cached":0.5},"audio":{"input":32,"cached":0.4,"output":64},"reasoning":true,"speech":false,"date":"2026-12-26"},
+  {"id":"gpt-4o-mini-tts","jobs":["synthesis"],"text":{"input":0.6},"image":{},"audio":{"output":12},"reasoning":false,"speech":true,"date":"2026-12-26"},
+  {"id":"gpt-transcribe","jobs":["transcription"],"text":{},"image":{},"audio":{},"reasoning":false,"speech":false,"date":"2026-12-26","minute":0.0045},
+  {"id":"gpt-4o-mini-transcribe","jobs":["transcription"],"text":{"input":1.25,"output":5},"image":{},"audio":{"input":3},"reasoning":false,"speech":false,"date":"2026-12-26"},
+  {"id":"gpt-image-2.6-flare","jobs":["images"],"text":{"input":5,"cached":1.25},"image":{"input":8,"cached":2,"output":30},"audio":{},"reasoning":false,"speech":false,"date":"2026-12-26"},
+  {"id":"gpt-image-2.6-sunburst","jobs":["images"],"text":{"input":5,"cached":1.25},"image":{"input":8,"cached":2,"output":30},"audio":{},"reasoning":false,"speech":false,"date":"2026-12-26"},
+  {"id":"gpt-image-2.5-flare","jobs":["images"],"text":{"input":5,"cached":1.25},"image":{"input":8,"cached":2,"output":30},"audio":{},"reasoning":false,"speech":false,"date":"2026-12-26"}
+]

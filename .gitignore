@@ -1,0 +1,23 @@
+node_modules/
+.next/
+*.tsbuildinfo
+.env*
+!.env.example
+data/
+data-demo/
+data-pre-migration-*/
+playwright-report/
+test-results/
+next-env.d.ts
+*.sqlite*
+api-key.*
+*.log
+*.zip
+.DS_Store
+Thumbs.db
+*.b2ready
+*.levelready
+
+# Local scratch scripts and logs, never committed
+.scratch/
+.commit-message.txt

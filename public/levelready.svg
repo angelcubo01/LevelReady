@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" width="96" height="96" role="img" aria-labelledby="name">
+  <title id="name">LevelReady</title>
+  <defs>
+    <clipPath id="book">
+      <path d="M5 18Q5 10 13 9Q32 6 48 14Q64 6 83 9Q91 10 91 18V65Q91 71 85 71Q63 69 48 78Q33 69 11 71Q5 71 5 65Z"/>
+    </clipPath>
+    <clipPath id="counterchange">
+      <path d="M0 5L48 40H0ZM48 5H96L48 40ZM48 40H96V75ZM0 75L48 40V75Z"/>
+    </clipPath>
+  </defs>
+  <path fill="#bbaaff" d="M1 22Q1 17 6 17H90Q95 17 95 22V76Q95 81 90 81Q66 79 48 89Q30 79 6 81Q1 81 1 76Z"/>
+  <path fill="#211a48" d="M3 19H93V77Q67 74 48 84Q29 74 3 77Z"/>
+  <g clip-path="url(#book)">
+    <path fill="#233689" d="M0 0H96V80H0Z"/>
+    <path d="M0 5L96 75M0 75L96 5" stroke="white" stroke-width="15"/>
+    <path d="M0 5L96 75M0 75L96 5" stroke="#ed284b" stroke-width="10" clip-path="url(#counterchange)"/>
+    <path d="M48 0V80M0 40H96" stroke="white" stroke-width="24"/>
+    <path d="M48 0V80M0 40H96" stroke="#ed284b" stroke-width="14"/>
+    <path fill="#100934" opacity=".14" d="M48 0V80H0V0Z"/>
+  </g>
+  <circle cx="73" cy="72" r="22" fill="#211a48"/>
+  <circle cx="73" cy="72" r="18" fill="#69efcb"/>
+  <path d="M64 72L70 78L82 66" fill="none" stroke="#191635" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
