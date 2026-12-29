@@ -18,7 +18,7 @@ import NotificationBell from './notification-bell'
 
 type Page = 'home' | 'history' | 'practice' | 'settings' | 'transfer' | 'run' | 'attempt'
 type Location = { view: Page; id?: string }
-type Status = { ai: boolean; partsOnly?: boolean; savedKey?: boolean; usage?: Usage; pricesAsOf?: string; models?: Record<string, string> }
+type Status = { ai: boolean; canSendToTeacher?: boolean; partsOnly?: boolean; savedKey?: boolean; usage?: Usage; pricesAsOf?: string; models?: Record<string, string> }
 type RunView = { run: Run; skills: Score[]; overall: number | null; grade: string | null }
 type Trend = { latest: Score; previous: Score | null }
 const icons = { reading: BookOpen, writing: FileText, listening: Headphones, speaking: Mic }
@@ -318,7 +318,7 @@ export default function B2Ready({ personalEmail, workspaceName = 'Personal Works
         {route.view === 'attempt' && (activeAttempt ? <>
           <button className="back" onClick={() => go('run', activeAttempt.runId)}><ArrowLeft size={17} />Back to overview</button>
           {activeAttempt.state === 'active' ? <AttemptView key={activeAttempt.id} aiAvailable={!!status?.ai} managed={!!personalEmail} attempt={activeAttempt} onUpdate={setAttempt} />
-            : activeAttempt.state === 'graded' ? <ReportView aiAvailable={!!status?.ai} managed={!!personalEmail} attempt={activeAttempt} onReset={part => confirmReset(activeAttempt.id, activeAttempt.paper, part)} onUpdate={setAttempt} onOpen={id => go('attempt', id)} onPractice={openNew} />
+            : activeAttempt.state === 'graded' ? <ReportView aiAvailable={!!status?.ai} managed={!!personalEmail} canSendToTeacher={status?.canSendToTeacher} attempt={activeAttempt} onReset={part => confirmReset(activeAttempt.id, activeAttempt.paper, part)} onUpdate={setAttempt} onOpen={id => go('attempt', id)} onPractice={openNew} />
             : <div className="surface empty">
               {activeAttempt.state === 'grading' ? <><Spin /><h2>Marking {PAPERS[activeAttempt.paper].short}</h2><p>Your answers are saved. You can come back to this report later.</p></> : <>
                 <ClipboardCheck size={32} /><h2>Submission saved</h2><p>{activeAttempt.error ?? 'Marking is pending.'}</p>
