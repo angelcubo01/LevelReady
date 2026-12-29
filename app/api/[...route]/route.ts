@@ -24,7 +24,7 @@ import { academyAccounts, changeAccount } from '../../../lib/multiacademy/accoun
 import { adminInsights } from '../../../lib/multiacademy/insights'
 import { billingStatus, creditInput, realSpend, saveAdminKey, saveCredit } from '../../../lib/multiacademy/openai-billing'
 import { academyGroups, changeGroup, markInput, sendExam, sentList, sharedLibrary, studentAttempt, studentLibrary, studentRun, teacherAct, teacherOverview, teacherView } from '../../../lib/multiacademy/teaching'
-import { markRead, notifications } from '../../../lib/multiacademy/relations'
+import { markRead, notifications, teachersOf, teachingEnabled } from '../../../lib/multiacademy/relations'
 
 export const runtime = 'nodejs'
 export const dynamic = 'force-dynamic'
@@ -236,7 +236,10 @@ export async function GET(request: NextRequest, { params }: Context) {
       if (entity === 'models') return json(catalogue())
       if (entity === 'studio-status') {
         cleanupVoice()
-        if (access.restricted) return json({ ai: aiUsable(), partsOnly: partsOnly() })
+        if (access.restricted) {
+          const canSendToTeacher = !!access.context && !access.teacher && teachingEnabled() && teachersOf(access.context.userId).length > 0
+          return json({ ai: aiUsable(), partsOnly: partsOnly(), canSendToTeacher })
+        }
         return json({ app: 'LevelReady', ai: hasKey(), savedKey: hasSavedKey(), usage: getUsage(), pricesAsOf: PRICE_DATE, models: selectedModels() })
       }
       if (entity === 'runs') return json(id ? getRun(id) : listRuns())

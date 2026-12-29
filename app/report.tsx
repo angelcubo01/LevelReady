@@ -13,9 +13,9 @@ export function ScoreStrip({ skills, overall, grade }: { skills: Score[]; overal
     {skills.some(score => score.outside) && <p className="score-note">* This result falls outside the published practice test reference points.</p>}</section>
 }
 
-type Props = { attempt: Attempt; aiAvailable: boolean; managed?: boolean; onReset: (part?: number) => void; onUpdate: (attempt: Attempt) => void; onOpen: (id: string) => void; onPractice: (scope: Scope, title: string) => void }
+type Props = { attempt: Attempt; aiAvailable: boolean; managed?: boolean; canSendToTeacher?: boolean; onReset: (part?: number) => void; onUpdate: (attempt: Attempt) => void; onOpen: (id: string) => void; onPractice: (scope: Scope, title: string) => void }
 
-export default function ReportView({ attempt, aiAvailable, managed = false, onUpdate, onOpen, onPractice, onReset }: Props) {
+export default function ReportView({ attempt, aiAvailable, managed = false, canSendToTeacher = false, onUpdate, onOpen, onPractice, onReset }: Props) {
   const [busy, setBusy] = useState(false)
   const [remove, setRemove] = useState(false)
   const [error, setError] = useState('')
@@ -71,10 +71,10 @@ export default function ReportView({ attempt, aiAvailable, managed = false, onUp
         <span>{managed ? 'Get personal feedback on your ' + (attempt.paper === 'speaking' ? 'speaking' : 'writing') + ' in place of this example.'
           : 'Send your ' + (attempt.paper === 'speaking' ? 'recordings and transcript' : 'writing') + ' to OpenAI to replace this sample with personal feedback. API charges apply.'}</span>
         <button className="btn btn-primary" disabled={busy} onClick={() => void markWithAI()}><Sparkles size={17} />Mark with AI</button>
-      </> : <>
+      </> : managed ? <>
         <span>Personal AI feedback is not available for your account right now.</span>
-        <button className="btn btn-primary" disabled={busy} onClick={() => void sendToTeacher()}>Send to my teacher</button>
-      </>}
+        {canSendToTeacher && <button className="btn btn-primary" disabled={busy} onClick={() => void sendToTeacher()}>Send to my teacher</button>}
+      </> : <span>Add an OpenAI API key in Settings to get AI feedback. You can still review your work with this sample report.</span>}
     </div>}
     {attempt.error && <p className="notice notice-error" role="alert">{attempt.error}</p>}
     {!report.sample && report.parts.some(part => part.part === 0 && part.points === null) && <p className="notice">There was too little evidence for a total Speaking score. Check the individual criteria below.</p>}
