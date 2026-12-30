@@ -18,9 +18,9 @@ export function ScoreStrip({ skills, overall, grade, level = DEFAULT_LEVEL }: { 
     {skills.some(score => score.outside) && <p className="score-note">{t("* This result falls outside the published practice test reference points.")}</p>}</section>
 }
 
-type Props = { attempt: Attempt; aiAvailable: boolean; managed?: boolean; onReset: (part?: number) => void; onUpdate: (attempt: Attempt) => void; onOpen: (id: string) => void; onPractice: (scope: Scope, title: string) => void }
+type Props = { attempt: Attempt; aiAvailable: boolean; managed?: boolean; canSendToTeacher?: boolean; onReset: (part?: number) => void; onUpdate: (attempt: Attempt) => void; onOpen: (id: string) => void; onPractice: (scope: Scope, title: string) => void }
 
-export default function ReportView({ attempt, aiAvailable, managed = false, onUpdate, onOpen, onPractice, onReset }: Props) {
+export default function ReportView({ attempt, aiAvailable, managed = false, canSendToTeacher = false, onUpdate, onOpen, onPractice, onReset }: Props) {
   const { t, locale, intlLocale } = useStudentText()
   const [busy, setBusy] = useState(false)
   const [remove, setRemove] = useState(false)
@@ -99,7 +99,7 @@ export default function ReportView({ attempt, aiAvailable, managed = false, onUp
         <button className="btn btn-primary" disabled={busy} onClick={() => void markWithAI()}><Sparkles size={17} />{t("Mark with AI")}</button>
       </> : !managed ? <span>Add an OpenAI API key in Settings to get AI feedback on this attempt.</span> : <>
         <span>{t("Personal AI feedback is not available for your account right now.")}</span>
-        <button className="btn btn-primary" disabled={busy} onClick={() => void sendToTeacher()}>{t("Send to my teacher")}</button>
+        {canSendToTeacher && <button className="btn btn-primary" disabled={busy} onClick={() => void sendToTeacher()}>{t("Send to my teacher")}</button>}
       </>}
     </div>}
     {attempt.error && <p className="notice notice-error" role="alert">{t(attempt.error)}</p>}

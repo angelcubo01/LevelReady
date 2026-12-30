@@ -23,7 +23,7 @@ import { useStudentText } from './student-language'
 type Page = 'tasks' | 'progress' | 'home' | 'history' | 'practice' | 'settings' | 'transfer' | 'run' | 'attempt'
 type Location = { view: Page; id?: string }
 type Assigned = { id: string; title: string; teacher: string; dueAt: string | null; level: Level; scope: Scope; openedAt: string }
-type Status = { ai: boolean; partsOnly?: boolean; canGenerate?: boolean; level?: Level; savedKey?: boolean; usage?: Usage; pricesAsOf?: string; models?: Record<string, string> }
+type Status = { ai: boolean; canSendToTeacher?: boolean; partsOnly?: boolean; canGenerate?: boolean; level?: Level; savedKey?: boolean; usage?: Usage; pricesAsOf?: string; models?: Record<string, string> }
 type RunView = { run: Run; skills: Score[]; overall: number | null; grade: string | null }
 type Trend = { latest: Score; previous: Score | null }
 const icons = { reading: BookOpen, writing: FileText, listening: Headphones, speaking: Mic }
@@ -451,7 +451,7 @@ export default function B2Ready({ personalEmail, workspaceName, displayName, acc
           {activeAttempt.mode === 'exam' && activeAttempt.state !== 'active' &&
             <Delivery key={activeAttempt.id} attempt={activeAttempt} busy={working} onStart={openAttempt} onSummary={() => go('run', activeAttempt.runId)} />}
           {activeAttempt.state === 'active' ? <AttemptView key={activeAttempt.id} aiAvailable={!!status?.ai} managed={!!personalEmail} attempt={activeAttempt} onUpdate={setAttempt} />
-            : activeAttempt.state === 'graded' ? <ReportView aiAvailable={!!status?.ai} managed={!!personalEmail} attempt={activeAttempt} onReset={part => confirmReset(activeAttempt.id, activeAttempt.paper, part)} onUpdate={setAttempt} onOpen={id => go('attempt', id)} onPractice={openNew} />
+            : activeAttempt.state === 'graded' ? <ReportView aiAvailable={!!status?.ai} managed={!!personalEmail} canSendToTeacher={status?.canSendToTeacher} attempt={activeAttempt} onReset={part => confirmReset(activeAttempt.id, activeAttempt.paper, part)} onUpdate={setAttempt} onOpen={id => go('attempt', id)} onPractice={openNew} />
             : <div className="surface empty">
               {activeAttempt.state === 'grading' ? <><Spin /><h2>{t('Marking {paper}', { paper: t(activeLevel.papers[activeAttempt.paper].short) })}</h2><p>{t('Your answers are saved. You can come back to this report later.')}</p></> : <>
                 <ClipboardCheck size={32} /><h2>{t('Submission saved')}</h2><p>{t(activeAttempt.error ?? 'Marking is pending.')}</p>

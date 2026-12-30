@@ -29,7 +29,7 @@ import { billingStatus, creditInput, realSpend, saveAdminKey, saveCredit } from 
 import { academyGroups, changeGroup, markInput, sendExam, sentList, studentAttempt, studentLibrary, studentRun, teacherAct, teacherOverview, teacherView } from '../../../lib/multiacademy/teaching'
 import { accessList, assignedList, copyToMine, libraryForRun, libraryList, libraryPage, previewLibrary, openToStudents, setAccess, setGroupGeneration, startAssigned } from '../../../lib/multiacademy/library-access'
 import { studentGenerationBlocked } from '../../../lib/multiacademy/limits'
-import { markRead, notifications } from '../../../lib/multiacademy/relations'
+import { markRead, notifications, teachersOf, teachingEnabled } from '../../../lib/multiacademy/relations'
 
 export const runtime = 'nodejs'
 export const dynamic = 'force-dynamic'
@@ -289,7 +289,10 @@ export async function GET(request: NextRequest, { params }: Context) {
       if (entity === 'models') return json(catalogue())
       if (entity === 'studio-status') {
         cleanupVoice()
-        if (access.restricted) return json({ ai: aiUsable(), partsOnly: partsOnly(), canGenerate: !studentGenerationBlocked(), level: access.level })
+        if (access.restricted) {
+          const canSendToTeacher = !!access.context && !access.teacher && teachingEnabled() && teachersOf(access.context.userId).length > 0
+          return json({ ai: aiUsable(), partsOnly: partsOnly(), canGenerate: !studentGenerationBlocked(), level: access.level, canSendToTeacher })
+        }
         return json({ app: 'LevelReady', ai: hasKey(), savedKey: hasSavedKey(), usage: getUsage(), pricesAsOf: PRICE_DATE, models: selectedModels() })
       }
       if (entity === 'runs') return json(id ? getRun(id) : listRuns())
