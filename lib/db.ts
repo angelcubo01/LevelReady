@@ -103,11 +103,11 @@ function monthKey() {
   const fields = new Intl.DateTimeFormat('en-CA', { year: 'numeric', month: '2-digit', timeZone: 'Europe/Madrid' }).formatToParts(new Date())
   return fields.find(field => field.type === 'year')!.value + '-' + fields.find(field => field.type === 'month')!.value
 }
-function budgetEur() {
+function budgetMicros() {
   const context = practiceContext()
-  if (context) return (one<{ monthly_budget_micros: number }>('SELECT monthly_budget_micros FROM academies WHERE id=?', context.academyId)?.monthly_budget_micros ?? 0) / 1e6
+  if (context) return one<{ monthly_budget_micros: number }>('SELECT monthly_budget_micros FROM academies WHERE id=?', context.academyId)?.monthly_budget_micros ?? 0
   const configured = Number(one<{ value: string }>("SELECT value FROM settings WHERE key = 'budget'")?.value ?? process.env.B2_MONTHLY_BUDGET_EUR ?? '5')
-  return Number.isFinite(configured) && configured >= 0 ? configured : 5
+  return micro(Number.isFinite(configured) && configured >= 0 ? configured : 5)
 }
 export function setBudget(budget: number) {
   run("INSERT INTO settings (key, value) VALUES ('budget', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", budget.toFixed(2))
@@ -120,7 +120,7 @@ export function getUsage(): Usage {
     month, ...(context ? [context.academyId] : []))
   const recorded = context ? manualExpenses(month, context.academyId) : 0
   return {
-    month, budget: budgetEur(),
+    month, budget: budgetMicros() / 1e6,
     used: rows.reduce((sum, item) => sum + (item.state === 'reserved' ? 0 : item.amount / 1_000_000), recorded / 1e6),
     reserved: rows.reduce((sum, item) => sum + (item.state === 'reserved' ? item.amount / 1_000_000 : 0), 0),
     events: rows.slice(0, 60).map(item => ({ kind: item.kind, amount: item.amount / 1_000_000, state: item.state, at: item.created_at })),
@@ -131,10 +131,43 @@ function manualExpenses(month: string, academyId: string) {
   return one<{ amount: number }>(`SELECT COALESCE(SUM(amount_micros),0) AS amount FROM academy_expenses
     WHERE academy_id=? AND expense_date LIKE ? AND voided_at IS NULL`, academyId, month + '-%')!.amount
 }
+
+function budgetBalances(month: string) {
+  const context = practiceContext()
+  const usage = context ? 'usage u JOIN personal_usage p ON p.usage_id=u.id' : 'usage u'
+  const { used, reserved } = one<{ used: number; reserved: number }>(`SELECT
+    COALESCE(SUM(u.amount) FILTER (WHERE u.state<>'reserved'),0) AS used,
+    COALESCE(SUM(u.amount) FILTER (WHERE u.state='reserved'),0) AS reserved
+    FROM ${usage} WHERE u.month=? ${context ? 'AND p.academy_id=?' : ''}`, month, ...(context ? [context.academyId] : []))!
+  const academy = budgetMicros() - used - (context ? manualExpenses(month, context.academyId) : 0)
+  const cap = context && one<{ month_limit_micros: number }>('SELECT month_limit_micros FROM budget_limits WHERE academy_id=? AND user_id=?', context.academyId, acting()!)
+  if (!context || !cap) return { academy, academyReserved: reserved, account: Infinity, accountReserved: 0 }
+  const individual = one<{ used: number; reserved: number }>(`SELECT
+    COALESCE(SUM(u.amount) FILTER (WHERE u.state<>'reserved'),0) AS used,
+    COALESCE(SUM(u.amount) FILTER (WHERE u.state='reserved'),0) AS reserved
+    FROM usage u JOIN personal_usage p ON p.usage_id=u.id WHERE u.month=? AND p.academy_id=? AND p.user_id=?`,
+    month, context.academyId, acting()!)!
+  return { academy, academyReserved: reserved, account: cap.month_limit_micros - individual.used, accountReserved: individual.reserved }
+}
+
+export function aiBudgetAvailable() {
+  const { academy, academyReserved, account, accountReserved } = budgetBalances(monthKey())
+  return academy > academyReserved && account > accountReserved
+}
+
+export function requireAiBudget(euros: number, month = monthKey()) {
+  const amount = micro(euros)
+  const { academy, academyReserved, account, accountReserved } = budgetBalances(month)
+  if (amount > account || account <= 0) throw new AppError(402, 'This exceeds the remaining budget for your account.', 'account-budget')
+  if (amount > academy) throw new AppError(402, 'This exceeds the remaining budget.', 'budget')
+  if (amount > account - accountReserved || amount > academy - academyReserved) {
+    throw new AppError(409, 'Another request is using the available budget. Try again when it finishes.', 'reserved')
+  }
+}
+
 export function reserve(kind: string, euros: number) {
   return transaction(() => {
     const month = monthKey()
-    const amount = micro(euros)
     const context = practiceContext()
     if (context && !one(`SELECT 1 FROM users u JOIN academies a ON a.id=u.academy_id
       JOIN academy_settings s ON s.academy_id=a.id JOIN api_credentials c ON c.id=s.credential_id
@@ -142,16 +175,9 @@ export function reserve(kind: string, euros: number) {
       ${one("SELECT 1 FROM sqlite_schema WHERE name='academy_expenses'") ? 'AND s.api_enabled=1' : ''}`, acting()!, context.academyId)) {
       throw new AppError(403, 'AI is unavailable for this account or academy.', 'credential')
     }
-    const { total, held } = one<{ total: number; held: number }>(
-      `SELECT COALESCE(SUM(amount),0) AS total, COALESCE(SUM(amount) FILTER (WHERE state='reserved'),0) AS held
-      FROM usage WHERE month=? ${context ? 'AND id IN (SELECT usage_id FROM personal_usage WHERE academy_id=?)' : ''}`,
-      month, ...(context ? [context.academyId] : []))!
-    const recorded = context ? manualExpenses(month, context.academyId) : 0
-    const limit = micro(budgetEur())
-    if (total + recorded - held + amount > limit) throw new AppError(402, 'This exceeds the remaining budget.', 'budget')
-    if (total + recorded + amount > limit) throw new AppError(409, 'Another request is using the available budget. Try again when it finishes.', 'reserved')
+    requireAiBudget(euros, month)
     const id = randomUUID()
-    run("INSERT INTO usage (id, month, kind, amount, state, created_at) VALUES (?, ?, ?, ?, 'reserved', ?)", id, month, kind, amount, now())
+    run("INSERT INTO usage (id, month, kind, amount, state, created_at) VALUES (?, ?, ?, ?, 'reserved', ?)", id, month, kind, micro(euros), now())
     return id
   })
 }

@@ -1,3 +1,5 @@
+import { DEFAULT_LEVEL, levelOf, type Level } from './levels'
+
 export const PAPERS = {
   reading: { label: 'Reading & Use of English', short: 'Reading', minutes: 75, description: 'Reading, grammar and vocabulary', parts: ['Multiple-choice cloze', 'Open cloze', 'Word formation', 'Key word transformations', 'Multiple choice', 'Gapped text', 'Multiple matching'] },
   writing: { label: 'Writing', short: 'Writing', minutes: 80, description: 'Structure and style', parts: ['Essay', 'Choice of task'] },
@@ -14,32 +16,30 @@ export type Option = { id: string; text: string }
 export type Passage = { label: string; text: string }
 export type Media = { url: string; duration: number; quadrant?: number }
 export type Clip = { id: string; lines: { voice: number; text: string; media?: Media }[]; media?: Media }
+export type ObjectiveNotes = { explanation: string; distractors: string; skill: string; drill: string }
+export type SpanishFeedback = { summary: string; strengths: string[]; priority: string; exercise: string; criteria?: { evidence: string; advice: string }[] }
 export type Question = {
   id: string; number: number; prompt: string; options: Option[]; stem?: string; clip?: string;
-  key: { answers: string[]; partial: string[]; evidence: string; explanation: string; distractors: string; skill: string; drill: string; cue?: string; };
+  key: ObjectiveNotes & { answers: string[]; partial: string[]; evidence: string; cue?: string; spanish?: ObjectiveNotes };
 }
 export type WritingTask = { id: string; genre: string; title: string; prompt: string; points: string[] }
 export type SpeakingPrompt = { question: string; followUp: string; photos: string[]; visuals: Media[]; ideas: string[]; questions: string[]; decision: string }
 // `level` is absent on units saved before B1 and C1 existed, which are all B2.
 export type Unit = { level?: 'b1' | 'b2' | 'c1'; paper: Paper; part: number; title: string; instructions: string; passages: Passage[]; questions: Question[]; clips: Clip[]; writing: WritingTask[]; speaking?: SpeakingPrompt }
 export type PublicUnit = Omit<Unit, 'questions' | 'clips'> & { questions: Omit<Question, 'key'>[]; clips: { id: string; media?: Media }[] }
-export type Outcome = { id: string; number: number; answer: string; correct: string[]; earned: number; max: number; evidence: string; explanation: string; distractors: string; skill: string; drill: string; clip?: Media; cue?: string }
+export type Outcome = ObjectiveNotes & { id: string; number: number; answer: string; correct: string[]; earned: number; max: number; evidence: string; clip?: Media; cue?: string; spanish?: ObjectiveNotes }
 export type Criterion = { name: string; score: number | null; evidence: string; advice: string }
 export type Turn = { id: string; part: number; role: 'examiner' | 'partner' | 'candidate'; at: number; text: string; media?: Media }
-export type Feedback = { part: number; title: string; points: number | null; max: number; summary: string; strengths: string[]; priority: string; exercise: string; outcomes?: Outcome[]; criteria?: Criterion[]; transcript?: Clip[]; revision?: string; sample?: boolean; taskId?: string }
+export type Feedback = { part: number; title: string; points: number | null; max: number; summary: string; strengths: string[]; priority: string; exercise: string; outcomes?: Outcome[]; criteria?: Criterion[]; transcript?: Clip[]; revision?: string; sample?: boolean; taskId?: string; spanish?: SpanishFeedback }
 export type Report = { parts: Feedback[]; skills: Score[]; overall: number | null; grade: string | null; attemptedAt: string; turns?: Turn[]; sample?: boolean; reviewer?: string }
 export type Score = { skill: Skill; raw: number; max: number; scale: number | null; outside: boolean }
 export type Skill = 'Reading' | 'Use of English' | 'Writing' | 'Listening' | 'Speaking'
 export type UnitStatus = { paper: Paper; part: number; state: 'queued' | 'generating' | 'ready' | 'error'; error?: string }
-export type Run = { id: string; materialId: string; materialNumber: number; scope: Scope; source: Source; createdAt: string; units: UnitStatus[]; attempts: { id: string; paper: Paper; state: string; elapsed: number; restartPart?: number; previousId?: string }[]; sent?: SentInfo }
-export type Attempt = { examReference: string; restartPart?: number; previousId?: string; id: string; runId: string; source: Source; mode: Mode; paper: Paper; state: 'active' | 'submitted' | 'grading' | 'graded'; startedAt: number; endsAt: number | null; answers: Record<string, string>; marked: string[]; plays: Record<string, number>; units: PublicUnit[]; turns: Turn[]; report?: Report; previousReport?: Report; error?: string; review?: ReviewInfo; sendsToTeacher?: boolean }
+export type Run = { id: string; materialId: string; materialNumber: number; level: Level; scope: Scope; source: Source; createdAt: string; units: UnitStatus[]; attempts: { id: string; paper: Paper; state: string; elapsed: number; restartPart?: number; previousId?: string }[]; sent?: SentInfo }
+export type Attempt = { serverNow?: number; examReference: string; restartPart?: number; previousId?: string; id: string; runId: string; level: Level; source: Source; mode: Mode; paper: Paper; state: 'active' | 'submitted' | 'grading' | 'graded'; startedAt: number; endsAt: number | null; answers: Record<string, string>; marked: string[]; plays: Record<string, number>; units: PublicUnit[]; turns: Turn[]; report?: Report; previousReport?: Report; error?: string; review?: ReviewInfo; sendsToTeacher?: boolean }
 export type SentInfo = { teacher: string; title: string; dueAt: string | null; marking: 'auto' | 'teacher' }
 export type ReviewInfo = { state: 'pending' | 'reviewed'; sentAt: string; reviewer?: string }
 export type Usage = { month: string; used: number; reserved: number; budget: number; events: { kind: string; amount: number; state: string; at: string }[] }
-
-// Answers sent shortly after the clock reaches zero still count. The browser
-// submits at zero, so its request needs time to arrive.
-export const submitGraceMs = 10_000
 
 export const timings: Record<Paper, number[]> = { reading: [8, 8, 8, 10, 13, 13, 15], writing: [40, 40], listening: [10, 10, 9, 11], speaking: [2, 4, 4, 4] }
 export const COUNTS: Partial<Record<Paper, number[]>> = { reading: [8, 8, 8, 6, 6, 6, 10], listening: [8, 10, 5, 7] }
@@ -72,8 +72,9 @@ export function overallScore(scores: Score[]) {
   return { overall, grade }
 }
 
-export function unitsFor(scope: Scope) {
-  return (scope.paper ? [scope.paper] : PAPER_IDS).flatMap(paper => PAPERS[paper].parts.flatMap((_, index) => !scope.part || scope.part === index + 1 ? [{ paper, part: index + 1 }] : []))
+export function unitsFor(scope: Scope, level: Level = DEFAULT_LEVEL) {
+  return (scope.paper ? [scope.paper] : PAPER_IDS).flatMap(paper =>
+    levelOf(level).papers[paper].parts.filter(item => !scope.part || item.part === scope.part).map(({ part }) => ({ paper, part })))
 }
 
 export function hasSolutions(units: Pick<UnitStatus, 'paper' | 'state'>[]) {
@@ -91,8 +92,9 @@ export function formatTime(seconds: number) {
   return `${Math.floor(bounded / 60).toString().padStart(2, '0')}:${(bounded % 60).toString().padStart(2, '0')}`
 }
 
-export function elapsedSeconds(started: number, ends: number | null, submitted?: string | null, now = Date.now()) {
-  const stop = Math.min(ends ?? Infinity, submitted ? Date.parse(submitted) : now)
+// The countdown is advisory. Only a manual submission stops elapsed time.
+export function elapsedSeconds(started: number, submitted?: string | null, now = Date.now()) {
+  const stop = submitted ? Date.parse(submitted) : now
   return Math.max(0, Math.floor((stop - started) / 1000))
 }
 

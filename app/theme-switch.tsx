@@ -2,10 +2,12 @@
 
 import { useEffect, useState } from 'react'
 import { Moon, Sun } from 'lucide-react'
+import { useStudentText } from './student-language'
 
 type Theme = 'light' | 'dark'
 
 export default function ThemeSwitch() {
+  const { t } = useStudentText()
   const [theme, setTheme] = useState<Theme>()
 
   useEffect(() => {
@@ -35,8 +37,8 @@ export default function ThemeSwitch() {
     try { localStorage.setItem('b2-theme', value) } catch { /* The current page still uses the selected theme. */ }
   }
 
-  return <div className="theme-switch" role="group" aria-label="Colour theme">
-    <button type="button" aria-label="Light theme" title="Light theme" aria-pressed={theme === 'light'} onClick={() => choose('light')}><Sun size={17} /></button>
-    <button type="button" aria-label="Dark theme" title="Dark theme" aria-pressed={theme === 'dark'} onClick={() => choose('dark')}><Moon size={17} /></button>
+  return <div className="theme-switch" role="group" aria-label={t("Colour theme")}>
+    <button type="button" aria-label={t("Light theme")} title={t("Light theme")} aria-pressed={theme === 'light'} onClick={() => choose('light')}><Sun size={17} /></button>
+    <button type="button" aria-label={t("Dark theme")} title={t("Dark theme")} aria-pressed={theme === 'dark'} onClick={() => choose('dark')}><Moon size={17} /></button>
   </div>
 }

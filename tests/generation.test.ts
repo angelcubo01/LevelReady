@@ -8,6 +8,7 @@ import { setTimeout as wait } from 'node:timers/promises'
 process.env.B2_DATA_DIR = mkdtempSync(join(tmpdir(), 'b2-generation-'))
 process.env.OPENAI_API_KEY = 'sk-test'
 process.env.OPENAI_SYNTHESIS_MODEL = 'test'
+process.env.B2_PARALLEL_PARTS = '3'
 const { createRun, getRun, startAttempt, claimPlay, retryRun, reuseRun } = await import('../lib/runs')
 const { makeUnit } = await import('../lib/ai')
 const { deleteExam } = await import('../lib/delete-exam')
@@ -128,7 +129,8 @@ test('Listening rejects repeated audio before review and keeps questions paired 
   mockAI(t, (name, data) => {
     if (name === 'b2_blind_review') {
       reviewTopics = data.topics
-      return audit(1, Array(8).fill('A'))
+      // Option order is shuffled before review, so solve by the option text, not a fixed letter.
+      return audit(1, data.questions!.map(q => (q.options as { id: string; text: string }[]).find(option => option.text === 'Choice A')!.id))
     }
     correction = data.revision?.issue ?? ''
     return { instructions: 'Listen', passages: [],

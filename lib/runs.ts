@@ -1,40 +1,51 @@
 import { examinerAudio } from './examiner'
-import { speakingPhases } from './speaking'
+import { phasesFor } from './speaking-levels'
 import { localModel } from './catalogue'
 import { selectedModels, modelCard } from './models'
 import { playKey, trackFor } from './listening'
 import { randomUUID } from 'node:crypto'
-import { all, AppError, assignMaterialNumbers, usdToEur, fromJson, getUsage, now, one, providerFailure, retryTemporary, run, toJson, transaction } from './db'
-import { aiUsable, hasKey, generateSpeakingPhoto, makeUnit, speakingAssessment, synthesize, transcribe, writingAssessment } from './ai'
+import { all, AppError, assignMaterialNumbers, usdToEur, fromJson, now, one, providerFailure, requireAiBudget, retryTemporary, run, toJson, transaction } from './db'
+import { aiUsable, hasKey, generateSpeakingPhoto, makeUnit, mapLimit, speakingAssessment, synthesize, transcribe, translateFeedbackPhrases, writingAssessment } from './ai'
 import { dropMedia, getMedia, readTurns } from './media'
 import { demoUnitsFor } from './demo/registry'
-import { DEFAULT_LEVEL, isLevel, levelOf, type Level } from './levels'
-import { elapsedSeconds, PAPERS, SPEAKING_CRITERIA, WRITING_CRITERIA, overallScore, submitGraceMs, taskKey, timings, unitsFor, type Attempt, type Feedback, type Paper, type Report, type Run, type Scope, type Score, type Skill, type Source, type Unit, type UnitStatus } from './exam'
+import { demoNotesEs } from './demo/feedback-es'
+import { DEFAULT_LEVEL, levelOf, levelOverall, partCount, partSpec, requirePart, strategyTips, type Level, type ObjectiveKind } from './levels'
+import { elapsedSeconds, WRITING_CRITERIA, taskKey, unitsFor, type Attempt, type Feedback, type Paper, type Report, type Run, type Scope, type Score, type Skill, type Source, type Unit, type UnitStatus } from './exam'
 import { gradeObjective, redact, scoresFor } from './marking'
 import { topicsFor } from './topics'
 import { practiceContext, viewing, withPractice, type PracticeContext } from './multiacademy/practice-context'
-import { requireFullExamAllowed } from './multiacademy/limits'
+import { partsOnly, requireFullExamAllowed, requireStudentGeneration } from './multiacademy/limits'
+import { captureRun } from './multiacademy/library'
 import { completeReview, personName, queueReview, reviewInfo, sendPolicy, sentInfo, teachersOf, teachingEnabled } from './multiacademy/relations'
+import { studentLanguage } from './multiacademy/student-language'
+import { needsSpanishFeedback } from './feedback-language'
+import { hasSpanish, studentText } from './student-text'
 
-type RunRow = { id: string; scope: string; source: Source; created_at: string; previous_attempt: string | null; level?: string }
+type RunRow = { id: string; scope: string; source: Source; created_at: string; previous_attempt: string | null; level: Level }
 type UnitRow = { paper: Paper; part: number; state: UnitStatus['state']; content: string | null; error: string | null }
 export type AttemptRow = { restart_part: number | null; previous_id: string | null; id: string; run_id: string; paper: Paper; state: Attempt['state']; started_at: number; ends_at: number | null; listening_at: number | null; answers: string; marked: string; report: string | null; error: string | null; submitted_at: string | null }
 type Task = { id: string; paper: Paper; part: number; context?: PracticeContext }
 type GenerationQueue = { pending: Map<string, Task>; active: Map<string, AbortController> }
-const jobs = globalThis as typeof globalThis & { b2Queue?: GenerationQueue; b2Grades?: Map<string, Promise<void>> }
+const jobs = globalThis as typeof globalThis & { b2Queue?: GenerationQueue; b2Grades?: Map<string, Promise<void>>; b2FeedbackTranslations?: Map<string, Promise<void>> }
 const queue: GenerationQueue = jobs.b2Queue ??= { pending: new Map(), active: new Map() }
-const parallelParts = 3
+const parallelParts = Math.max(1, Number(process.env.B2_PARALLEL_PARTS) || 5)
 const gradingJobs = () => jobs.b2Grades ??= new Map()
 
 export function getRunRow(id: string) {
-  const item = one<RunRow>('SELECT * FROM runs WHERE id = ?' + ownRun('runs.id'), id)
+  const { where, args } = ownRun('runs.id')
+  const item = one<RunRow>('SELECT * FROM runs WHERE id = ?' + where, id, ...args)
   if (!item) throw new AppError(404, 'Exam not found.')
   return item
 }
 function ownRun(reference: 'runs.id' | 'a.run_id' | 'attempts.run_id') {
-  return practiceContext()
-    ? ` AND EXISTS (SELECT 1 FROM run_ownership o WHERE o.run_id=${reference} AND o.user_id=practice_user() AND o.academy_id=practice_academy())`
-    : ''
+  const context = practiceContext()
+  if (!context) return { where: '', args: [] }
+  const level = context.studentLevel
+  const material = level ? ' JOIN runs material ON material.id=o.run_id AND material.level=?' : ''
+  return {
+    where: ` AND EXISTS (SELECT 1 FROM run_ownership o${material} WHERE o.run_id=${reference} AND o.user_id=practice_user() AND o.academy_id=practice_academy())`,
+    args: level ? [level] : [],
+  }
 }
 function getRows(runId: string, paper?: Paper) {
   return paper ? all<UnitRow>('SELECT * FROM units WHERE run_id = ? AND paper = ? ORDER BY part', runId, paper)
@@ -47,12 +58,19 @@ export function readyUnits(runId: string, paper: Paper) {
     const unit = fromJson<Unit>(row.content!)
     // Older demo attempts have the same questions but Spanish answer explanations.
     if (demo && unit.questions.length) {
-      const current = demoUnitsFor(isLevel(origin.level) ? origin.level : DEFAULT_LEVEL).find(item => item.paper === paper && item.part === unit.part)
+      const current = demoUnitsFor(origin.level).find(item => item.paper === paper && item.part === unit.part)
       for (const question of unit.questions) {
         const match = current?.questions.find(item => item.id === question.id && item.prompt === question.prompt)
         if (match) {
           const { explanation, distractors, skill, drill } = match.key
           Object.assign(question.key, { explanation, distractors, skill, drill })
+          const notes = demoNotesEs(origin.level, paper, question.number)
+          const spec = partSpec(origin.level, paper, unit.part)
+          if (notes && spec) question.key.spanish = {
+            explanation: notes[0], distractors: notes[1] ?? '',
+            skill: studentText('es', hasSpanish(skill) ? skill : spec.title),
+            drill: studentText('es', strategyTips[spec.kind as ObjectiveKind]),
+          }
         }
       }
     }
@@ -69,24 +87,24 @@ export function materialNumber(id: string) {
 }
 function runView(row: RunRow): Run {
   return {
-    id: row.id, materialId: materialId(row.id), materialNumber: materialNumber(row.id), source: row.source, scope: fromJson(row.scope), createdAt: row.created_at,
+    id: row.id, materialId: materialId(row.id), materialNumber: materialNumber(row.id), level: row.level, source: row.source, scope: fromJson(row.scope), createdAt: row.created_at,
     units: all<UnitStatus>('SELECT paper, part, state, error FROM units WHERE run_id = ? ORDER BY rowid', row.id)
       .map(item => ({ ...item, error: item.error ?? undefined })),
     attempts: all<AttemptRow>(`SELECT a.id, paper, state, started_at, ends_at, submitted_at, r.part AS restart_part, r.previous_id
       FROM attempts a LEFT JOIN exam_restarts r ON a.id=r.attempt_id WHERE run_id = ? ORDER BY started_at`, row.id)
-      .map(item => ({ id: item.id, paper: item.paper, state: item.state, restartPart: item.restart_part ?? undefined, previousId: item.previous_id ?? undefined, elapsed: elapsedSeconds(item.started_at, item.ends_at, item.submitted_at) })),
+      .map(item => ({ id: item.id, paper: item.paper, state: item.state, restartPart: item.restart_part ?? undefined, previousId: item.previous_id ?? undefined, elapsed: elapsedSeconds(item.started_at, item.submitted_at) })),
     sent: teachingEnabled() ? sentInfo(row.id) : undefined,
   }
 }
 
-export function estimate(scope: Scope) {
+export function estimate(scope: Scope, level: Level = DEFAULT_LEVEL) {
   const models = selectedModels()
   const generation = modelCard(models.text)?.text
   const review = modelCard(models.reviewer)?.text
   const speech = models.synthesis === localModel ? 0 : modelCard(models.synthesis)?.audio.output ?? 20
   const image = modelCard(models.images)?.image.output ?? 30
   // Use the reference workload and add the difference for the selected token rates.
-  const euros = unitsFor(scope).reduce((sum, { paper, part }) => {
+  const euros = unitsFor(scope, level).reduce((sum, { paper, part }) => {
     const objective = paper === 'reading' || paper === 'listening'
     const extraText = 1800 * ((generation?.input ?? .10) - .10) + (objective ? 3500 : 800) * ((generation?.output ?? .50) - .50)
     const extraCheck = objective ? 3500 * ((review?.input ?? 1) - 1) + 1100 * ((review?.output ?? 5) - 5) : 0
@@ -101,40 +119,56 @@ export function createRun(scope: Scope, source: Source, level: Level = DEFAULT_L
   // A full exam is every paper at once. Accounts limited to single parts may only ask for one paper or part.
   if (scope.mode === 'exam') requireFullExamAllowed()
   if (source === 'ai') {
+    requireStudentGeneration()
     if (!hasKey()) throw new AppError(400, 'AI generation is currently unavailable. Contact your platform administrator.', 'credential')
-    const { used, reserved, budget } = getUsage()
-    if (used + reserved + estimate(scope) > budget + 1e-8) throw new AppError(402, 'This exceeds the remaining budget. Try a single part or contact your platform administrator.', 'budget')
+    requireAiBudget(estimate(scope, level))
   }
-  const id = randomUUID()
-  transaction(() => {
-    run('INSERT INTO runs (id, source, scope, created_at, level) VALUES (?, ?, ?, ?, ?)', id, source, toJson(scope), now(), level)
-    assignMaterialNumbers()
-    for (const { paper, part } of unitsFor(scope)) {
-      const unit = source === 'demo' ? demoUnitsFor(level).find(item => item.paper === paper && item.part === part) : undefined
-      run('INSERT INTO units (run_id, paper, part, state, content) VALUES (?, ?, ?, ?, ?)', id, paper, part, unit ? 'ready' : 'queued', unit ? toJson(unit) : null)
-    }
-  })
+  const id = transaction(() => insertRun(scope, source, level))
   if (source === 'ai') kickGeneration(id)
   return runView(getRunRow(id))
 }
 
+function insertRun(scope: Scope, source: Source, level: Level) {
+  const target = unitsFor(scope, level)
+  if (!target.length) throw new AppError(400, 'Select a part available at this exam level.')
+  const id = randomUUID()
+  run('INSERT INTO runs (id, source, scope, created_at, level) VALUES (?, ?, ?, ?, ?)', id, source, toJson(scope), now(), level)
+  assignMaterialNumbers()
+  for (const { paper, part } of target) {
+    const unit = source === 'demo' ? demoUnitsFor(level).find(item => item.paper === paper && item.part === part) : undefined
+    run('INSERT INTO units (run_id, paper, part, state, content) VALUES (?, ?, ?, ?, ?)', id, paper, part, unit ? 'ready' : 'queued', unit ? toJson(unit) : null)
+  }
+  return id
+}
+
+/** Prepare free material in the student's workspace inside the level change transaction. */
+export function ensureStarterDemo(level: Level) {
+  const scope: Scope = partsOnly() ? { mode: 'exercise', paper: 'reading', part: 1 } : { mode: 'exam' }
+  const { where, args } = ownRun('runs.id')
+  const ready = one(`SELECT 1 FROM runs WHERE level=? AND json_extract(scope, '$.mode')=?
+    AND (? IS NULL OR (json_extract(scope, '$.paper')='reading' AND json_extract(scope, '$.part')=1))
+    AND (SELECT COUNT(*) FROM units WHERE run_id=runs.id AND state='ready' AND content IS NOT NULL)=?` + where,
+    level, scope.mode, scope.part ?? null, unitsFor(scope, level).length, ...args)
+  if (!ready) insertRun(scope, 'demo', level)
+}
+
 export function getRun(id: string) {
-  expireAttempts(id)
   const row = getRunRow(id)
   if (row.source === 'ai' && !viewing() && one("SELECT 1 FROM units WHERE run_id = ? AND state = 'queued'", id)) kickGeneration(id)
   const current = runView(row)
   const reports = all<{ report: string }>("SELECT report FROM attempts WHERE run_id = ? AND state = 'graded' AND report IS NOT NULL", id).map(row => fromJson<Report>(row.report))
   const skills = reports.flatMap(report => report.skills)
-  return { run: current, skills, ...overallScore(skills) }
+  return { run: current, skills, ...levelOverall(row.level, skills) }
 }
 export function listRuns() {
-  expireAttempts()
-  return all<RunRow>('SELECT id,source,scope,created_at FROM runs WHERE 1=1' + ownRun('runs.id') + ' ORDER BY created_at DESC,rowid DESC').map(runView)
+  const { where, args } = ownRun('runs.id')
+  return all<RunRow>('SELECT * FROM runs WHERE 1=1' + where + ' ORDER BY created_at DESC,rowid DESC', ...args).map(runView)
 }
 
 export function skillProgress() {
+  const { where, args } = ownRun('runs.id')
   const reports = all<{ report: string }>("SELECT report FROM attempts JOIN runs ON runs.id=attempts.run_id WHERE json_extract(scope,'$.mode')='exam' AND state='graded' AND report IS NOT NULL"
-    + ownRun('runs.id') + ' ORDER BY submitted_at DESC LIMIT 100')
+    + where + ' ORDER BY submitted_at DESC LIMIT 100', ...args)
   const bySkill = new Map<Skill, Score[]>()
   for (const row of reports) {
     const report = fromJson<Report>(row.report)
@@ -150,6 +184,7 @@ export function skillProgress() {
 export function retryRun(id: string, paper: Paper, part: number) {
   const row = getRunRow(id)
   if (!hasKey() || row.source !== 'ai') throw new AppError(400, 'AI generation is currently unavailable.')
+  requireStudentGeneration()
   const changed = run("UPDATE units SET state = 'queued', error = NULL WHERE run_id = ? AND paper = ? AND part = ? AND state = 'error'", id, paper, part)
   if (!changed.changes) throw new AppError(409, 'Only a failed part can be retried.')
   kickGeneration(id, { id, paper, part })
@@ -169,30 +204,38 @@ async function fillAssets(id: string, unit: Unit, signal: AbortSignal) {
     }
     writeDraft(id, unit)
   }
-  for (const clip of unit.clips) {
-    if (!clip.media) {
-      signal.throwIfAborted()
-      clip.media = await synthesize(clip, undefined, checkpoint)
-      const fragments = clip.lines.flatMap(line => line.media ? [line.media.url] : [])
-      clip.lines.forEach(line => { delete line.media })
-      checkpoint(clip.media.url)
-      await Promise.all(fragments.map(dropMedia))
-    }
-  }
+  // Recordings are independent, so voice a couple at once (each already voices its lines in parallel).
+  await mapLimit(unit.clips, selectedModels().synthesis === localModel ? 1 : 2, async clip => {
+    if (clip.media) return
+    signal.throwIfAborted()
+    clip.media = await synthesize(clip, undefined, checkpoint)
+    const fragments = clip.lines.flatMap(line => line.media ? [line.media.url] : [])
+    clip.lines.forEach(line => { delete line.media })
+    checkpoint(clip.media.url)
+    await Promise.all(fragments.map(dropMedia))
+  })
   if (unit.speaking && selectedModels().synthesis === localModel) {
-    for (const phase of speakingPhases([unit])) {
+    for (const phase of phasesFor(unit.level ?? DEFAULT_LEVEL, [unit])) {
       if (selectedModels().synthesis !== localModel) break
       signal.throwIfAborted()
       await examinerAudio(phase.prompt)
     }
   }
   if (unit.speaking?.photos.length) {
-    for (const description of unit.speaking.photos.slice(unit.speaking.visuals.length)) {
-      signal.throwIfAborted()
-      const photo = await generateSpeakingPhoto(description)
-      unit.speaking.visuals.push(photo)
-      checkpoint(photo.url)
+    // The photos are independent, so request them together. Visuals stay in photo order.
+    const speaking = unit.speaking
+    const pending = speaking.photos.slice(speaking.visuals.length)
+    signal.throwIfAborted()
+    const made = await Promise.allSettled(pending.map(description => generateSpeakingPhoto(description)))
+    // visuals[i] must match photos[i], so keep only the photos before the first failure.
+    let failure: PromiseRejectedResult | undefined
+    for (const result of made) {
+      if (result.status === 'rejected') { failure ??= result; continue }
+      if (failure) { void dropMedia(result.value.url); continue }
+      speaking.visuals.push(result.value)
+      checkpoint(result.value.url)
     }
+    if (failure) throw failure.reason
   }
 }
 
@@ -247,17 +290,22 @@ function pump() {
 }
 
 async function generatePart({ id, paper, part }: Task, row: UnitRow, signal: AbortSignal) {
-  const scope = fromJson<Scope>(getRunRow(id).scope)
+  const origin = getRunRow(id)
+  const scope = fromJson<Scope>(origin.scope)
   const theme = paper === 'speaking' && part === 4
     ? readyUnits(id, 'speaking').find(unit => unit.part === 3)?.speaking?.question : undefined
-  const topics = theme ? [] : topicsFor(id, paper, part)
-  const level = isLevel(getRunRow(id).level) ? getRunRow(id).level as Level : DEFAULT_LEVEL
+  const level = origin.level
+  const topics = theme ? [] : topicsFor(id, paper, part, level)
   const unit = row.content ? fromJson<Unit>(row.content) : await makeUnit(paper, part, scope.focus, theme, signal, topics, level)
   signal.throwIfAborted()
   writeDraft(id, unit)
   await retryTemporary(() => fillAssets(id, unit, signal), signal)
   signal.throwIfAborted()
   run("UPDATE units SET state = 'ready' WHERE run_id = ? AND paper = ? AND part = ?", id, paper, part)
+  // Finished AI material joins the shared library that every teacher on the platform can use.
+  if (!one("SELECT 1 FROM units WHERE run_id = ? AND state <> 'ready'", id)) {
+    void captureRun(id).catch(error => console.error('[B2] Library capture failed', error instanceof Error ? error.message : 'unknown'))
+  }
 }
 
 export function reuseRun(id: string, scope?: Scope, previousAttempt?: string) {
@@ -265,7 +313,8 @@ export function reuseRun(id: string, scope?: Scope, previousAttempt?: string) {
   const newScope = scope ?? fromJson<Scope>(origin.scope)
   // Copying a saved exam would give a full exam too, so it follows the same rule as creating one.
   if (newScope.mode === 'exam') requireFullExamAllowed()
-  const target = unitsFor(newScope)
+  const target = unitsFor(newScope, origin.level)
+  if (!target.length) throw new AppError(400, 'Select a part available at this exam level.')
   const existing = getRows(id)
   const selected = target.map(({ paper, part }) => existing.find(item => item.paper === paper && item.part === part && item.state === 'ready' && item.content))
   if (selected.some(item => !item)) throw new AppError(409, 'Some parts of the original exam are not ready yet.')
@@ -291,18 +340,17 @@ export function startAttempt(runId: string, paper: Paper, timed: boolean) {
     draft = fromJson<Record<string, string>>(previous.answers)
     if (scope.part) draft = Object.fromEntries(Object.entries(draft).filter(([key]) => key.startsWith('writing-' + scope.part + '-')))
   }
-  return getAttempt(insertAttempt(runId, paper, timed || scope.mode === 'exam', scope.mode === 'exam', scope.part, draft))
+  return getAttempt(insertAttempt(row, paper, timed || scope.mode === 'exam', scope.mode === 'exam', scope.part, draft))
 }
 
-function insertAttempt(runId: string, paper: Paper, timed: boolean, exam: boolean, part: number | undefined,
+function insertAttempt(origin: RunRow, paper: Paper, timed: boolean, exam: boolean, part: number | undefined,
   answers: Record<string, string>, marked: string[] = []) {
   const id = randomUUID()
   const started = Date.now()
-  const minutes = part ? timings[paper][part - 1] : PAPERS[paper].minutes
+  const minutes = part ? requirePart(origin.level, paper, part).minutes : levelOf(origin.level).papers[paper].minutes
   const ends = timed ? started + minutes * 60_000 : null
   run("INSERT INTO attempts (id, run_id, paper, state, started_at, ends_at, listening_at, answers, marked) VALUES (?, ?, ?, 'active', ?, ?, ?, ?, ?)",
-    id, runId, paper, started, ends, paper === 'listening' && exam ? started : null, toJson(answers), toJson(marked))
-  if (ends) setTimeout(() => { expireAttempts(runId) }, Math.max(0, ends - Date.now()) + submitGraceMs + 20).unref()
+    id, origin.id, paper, started, ends, paper === 'listening' && exam ? started : null, toJson(answers), toJson(marked))
   return id
 }
 
@@ -324,7 +372,7 @@ export function resetExamAttempt(id: string, part?: number) {
       throw new AppError(409, 'Choose a marked paper in a full exam.')
     }
     const units = getRows(origin.id, row.paper)
-    if (units.length !== PAPERS[row.paper].parts.length || units.some(u => u.state !== 'ready' || !u.content) ||
+    if (units.length !== partCount(origin.level, row.paper) || units.some(u => u.state !== 'ready' || !u.content) ||
         (part !== undefined && !units.some(u => u.part === part))) {
       throw new AppError(400, 'Choose an available part of this paper.')
     }
@@ -337,7 +385,7 @@ export function resetExamAttempt(id: string, part?: number) {
     run('UPDATE attempts SET run_id=? WHERE id=?', archive, id)
 
     const keep = part ? outsidePart(row, part) : { answers: {}, marked: [] }
-    const next = insertAttempt(origin.id, row.paper, true, true, part, keep.answers, keep.marked)
+    const next = insertAttempt(origin, row.paper, true, true, part, keep.answers, keep.marked)
     const writing = part && row.paper === 'writing'
       ? fromJson<Report>(row.report).parts.find(item => item.part !== part && item.part > 0) : undefined
     run('INSERT INTO exam_restarts (attempt_id, previous_id, part, writing) VALUES (?,?,?,?)',
@@ -354,25 +402,16 @@ export function resetExamAttempt(id: string, part?: number) {
   })
 }
 
-function expireAttempts(runId?: string) {
-  if (viewing()) return
-  const active = "SELECT id FROM attempts WHERE state = 'active' AND ends_at + ? <= ?" + ownRun('attempts.run_id')
-  const closeBefore = Date.now()
-  const rows = runId ? all<{ id: string }>(active + ' AND run_id = ?', submitGraceMs, closeBefore, runId)
-    : all<{ id: string }>(active, submitGraceMs, closeBefore)
-  for (const { id } of rows) submitAttempt(id)
-}
-
 export function getAttemptRow(id: string) {
+  const { where, args } = ownRun('a.run_id')
   const row = one<AttemptRow>('SELECT a.*,r.part AS restart_part,r.previous_id FROM attempts a LEFT JOIN exam_restarts r ON a.id=r.attempt_id WHERE a.id=?'
-    + ownRun('a.run_id'), id)
+    + where, id, ...args)
   if (!row) throw new AppError(404, 'Attempt not found.')
   return row
 }
 export function activeAttempt(id: string, speaking = false) {
   const row = getAttemptRow(id)
-  if (row.state !== 'active' || row.ends_at && row.ends_at + submitGraceMs <= Date.now()) {
-    if (row.state === 'active') submitAttempt(id)
+  if (row.state !== 'active') {
     throw new AppError(409, 'This attempt has already been submitted.')
   }
   if (speaking && row.paper !== 'speaking') throw new AppError(400, 'This is not a Speaking attempt.')
@@ -396,7 +435,6 @@ export function claimPlay(id: string, part: number, question: number) {
 
 export function getAttempt(id: string): Attempt {
   let row = getAttemptRow(id)
-  if (row.state === 'active' && row.ends_at && row.ends_at + submitGraceMs <= Date.now() && !viewing()) return submitAttempt(id)
   // A restart returns interrupted marking to "submitted". Local Reading and Listening marking is free,
   // so resume it here instead of waiting for the student to press Retry. A recorded error stops the loop.
   if (row.state === 'submitted' && !row.error && (row.paper === 'reading' || row.paper === 'listening') && !viewing()) {
@@ -405,18 +443,19 @@ export function getAttempt(id: string): Attempt {
   }
   const origin = getRunRow(row.run_id)
   const mode = fromJson<Scope>(origin.scope).mode
-  const report: Report | undefined = row.report ? fromJson<Report>(row.report) : undefined
+  const units = readyUnits(row.run_id, row.paper)
+  const report = row.report ? reportForView(fromJson<Report>(row.report), units) : undefined
   const selected = row.state === 'active' ? row.restart_part : null
   const visible = (key: string) => !selected || key.startsWith(row.paper + '-' + selected + '-')
   return {
     restartPart: row.restart_part ?? undefined, previousId: row.previous_id ?? undefined,
-    id, examReference: String(materialNumber(row.run_id)), runId: row.run_id, source: origin.source, mode, paper: row.paper, state: row.state,
-    startedAt: row.started_at, endsAt: row.ends_at, plays: Object.fromEntries(
+    id, examReference: String(materialNumber(row.run_id)), runId: row.run_id, level: origin.level, source: origin.source, mode, paper: row.paper, state: row.state,
+    serverNow: Date.now(), startedAt: row.started_at, endsAt: row.ends_at, plays: Object.fromEntries(
       all<{ part: number; clip: string; plays: number }>('SELECT part, clip, plays FROM listening_plays WHERE attempt_id = ?', id)
         .filter(play => !selected || play.part === selected).map(row => [playKey(row.part, row.clip), row.plays])),
     answers: Object.fromEntries(Object.entries(fromJson<Record<string, string>>(row.answers)).filter(([key]) => visible(key))),
     marked: fromJson<string[]>(row.marked).filter(visible),
-    units: readyUnits(row.run_id, row.paper).filter(unit => !selected || unit.part === selected).map(redact),
+    units: units.filter(unit => !selected || unit.part === selected).map(redact),
     turns: row.paper === 'speaking' && (row.state !== 'active' || mode !== 'exam') ? readTurns(id) : [],
     report, error: row.error ?? undefined,
     previousReport: origin.previous_attempt ? readReport(origin.previous_attempt) : undefined,
@@ -427,7 +466,63 @@ export function getAttempt(id: string): Attempt {
 
 function readReport(id: string): Report | undefined {
   const row = getAttemptRow(id)
-  return row.report ? fromJson<Report>(row.report) : undefined
+  return row.report ? reportForView(fromJson<Report>(row.report), readyUnits(row.run_id, row.paper)) : undefined
+}
+
+export function reportForView(report: Report, units: Unit[]) {
+  for (const part of report.parts) {
+    const questions = units.find(unit => unit.part === part.part)?.questions
+    for (const item of part.outcomes ?? []) {
+      item.spanish ??= questions?.find(question => question.id === item.id && question.number === item.number)?.key.spanish
+    }
+  }
+  return report
+}
+
+export async function translateSavedFeedback(id: string) {
+  const row = getAttemptRow(id)
+  if (row.state !== 'graded' || !row.report) throw new AppError(409, 'Choose a saved report to translate.')
+  const reports = jobs.b2FeedbackTranslations ??= new Map()
+  const existing = reports.get(id)
+  if (existing) { await existing; return getAttempt(id) }
+  const original = row.report
+  const report = reportForView(fromJson<Report>(original), readyUnits(row.run_id, row.paper))
+  const parts = report.parts.filter(needsSpanishFeedback)
+  if (!parts.length) return getAttempt(id)
+  if (!aiUsable()) throw new AppError(403, 'AI is not available for your account.', 'credential')
+
+  function translatePart(part: Feedback, copy: (text: string) => string) {
+    if (part.outcomes) {
+      part.outcomes = part.outcomes.map(item => item.spanish ? item : { ...item, spanish: {
+        explanation: copy(item.explanation), distractors: copy(item.distractors), skill: copy(item.skill), drill: copy(item.drill),
+      } })
+    } else {
+      part.spanish = {
+        summary: copy(part.summary), strengths: part.strengths.map(copy), priority: copy(part.priority), exercise: copy(part.exercise),
+        criteria: part.criteria?.map(row => ({ evidence: copy(row.evidence), advice: copy(row.advice) })),
+      }
+    }
+  }
+  const job = (async () => {
+    const collected = new Set<string>()
+    for (const part of parts) translatePart({ ...part }, phrase => {
+      if (phrase && !hasSpanish(phrase)) collected.add(phrase)
+      return phrase
+    })
+    const phrases = [...collected]
+    const { translations } = phrases.length ? await translateFeedbackPhrases(phrases) : { translations: [] }
+    if (translations.length !== phrases.length || translations.some(phrase => !phrase.trim())) {
+      throw new AppError(422, 'Could not complete this feedback translation. Please try again.')
+    }
+    const translated = new Map(phrases.map((phrase, index) => [phrase, translations[index]]))
+    for (const part of parts) translatePart(part, phrase => translated.get(phrase) ?? studentText('es', phrase))
+    if (!run('UPDATE attempts SET report=? WHERE id=? AND report=?', toJson(report), id, original).changes) {
+      throw new AppError(409, 'The feedback changed while it was being translated. Open the updated report.')
+    }
+  })().finally(() => reports.delete(id))
+  reports.set(id, job)
+  await job
+  return getAttempt(id)
 }
 
 function sanitizeAnswers(row: AttemptRow, incoming: Record<string, string>, marks: string[]) {
@@ -467,8 +562,7 @@ export function submitAttempt(id: string, incoming?: Record<string, string>, mar
       run("UPDATE attempts SET state = 'submitted', error = NULL WHERE id = ?", id)
       return
     }
-    const canAccept = incoming && (!row.ends_at || row.ends_at + submitGraceMs > Date.now())
-    const values = canAccept ? sanitizeAnswers(row, incoming, marks) : { answers: fromJson<Record<string, string>>(row.answers), marked: fromJson<string[]>(row.marked) }
+    const values = incoming ? sanitizeAnswers(row, incoming, marks) : { answers: fromJson<Record<string, string>>(row.answers), marked: fromJson<string[]>(row.marked) }
     run("UPDATE attempts SET state = 'submitted', answers = ?, marked = ?, submitted_at = ?, error = NULL WHERE id = ?", toJson(values.answers), toJson(values.marked), now(), id)
   })
   kickGrade(id)
@@ -519,17 +613,17 @@ export async function markStudentWork(id: string, input: { mode: 'ai' } | { mode
     })
     return getAttempt(id)
   }
-  const max = row.paper === 'writing' ? 20 : 60
-  const names = row.paper === 'writing' ? WRITING_CRITERIA : SPEAKING_CRITERIA
+  const level = getRunRow(row.run_id).level
+  const names = row.paper === 'writing' ? WRITING_CRITERIA : levelOf(level).speakingCriteria
   const units = readyUnits(row.run_id, row.paper)
   const parts: Feedback[] = []
   for (const given of input.parts) {
     const template = sample.parts.find(item => item.part === given.part)
     if (!template) throw new AppError(400, 'Part ' + given.part + ' does not belong to this attempt.')
-    const limit = given.part === 0 ? 60 : max
+    const limit = template.max
     if (given.points !== null && (given.points < 0 || given.points > limit)) throw new AppError(400, 'Marks for part ' + given.part + ' must be between 0 and ' + limit + '.')
     parts.push({
-      ...template, points: given.points, max: template.max || limit, sample: undefined,
+      ...template, points: given.points, sample: undefined, spanish: undefined,
       summary: given.summary.slice(0, 1500), strengths: (given.strengths ?? []).map(item => item.slice(0, 400)).slice(0, 6),
       priority: (given.priority ?? template.priority).slice(0, 800), exercise: (given.exercise ?? template.exercise).slice(0, 800),
       criteria: given.criteria?.length ? given.criteria.filter(item => names.includes(item.name)).map(item => ({
@@ -539,7 +633,7 @@ export async function markStudentWork(id: string, input: { mode: 'ai' } | { mode
   for (const template of sample.parts) if (!parts.some(item => item.part === template.part)) parts.push({ ...template, sample: undefined })
   parts.sort((a, b) => a.part - b.part)
   const skills = scoresFor(units, parts)
-  const report: Report = { ...sample, parts, skills, ...overallScore(skills), sample: undefined, reviewer: teacher }
+  const report: Report = { ...sample, parts, skills, ...levelOverall(level, skills), sample: undefined, reviewer: teacher }
   transaction(() => {
     run('UPDATE attempts SET report = ?, error = NULL WHERE id = ?', toJson(report), id)
     completeReview(id, context.userId, context.actorId, row.paper)
@@ -595,11 +689,15 @@ function feedbackCache(id: string) {
 
 async function buildReport(row: AttemptRow, useAI: boolean): Promise<Report> {
   const units = readyUnits(row.run_id, row.paper)
+  const level = getRunRow(row.run_id).level
+  const spec = levelOf(level)
   const answers = fromJson<Record<string, string>>(row.answers)
   const parts: Feedback[] = []
   const cache = feedbackCache(row.id)
   const turns = row.paper === 'speaking' ? readTurns(row.id) : undefined
   const sample = !useAI && (row.paper === 'writing' || row.paper === 'speaking')
+  const learner = practiceContext()?.userId
+  const spanish = Boolean(learner && studentLanguage(learner) === 'es')
 
   if (row.paper === 'writing') {
     if (row.restart_part) {
@@ -630,7 +728,7 @@ async function buildReport(row: AttemptRow, useAI: boolean): Promise<Report> {
           priority: 'Address every point in the task.', exercise: 'Outline three paragraphs with an idea and an example in each.',
           criteria: WRITING_CRITERIA.map(name => ({ name, score: 0, evidence: 'No answer submitted.', advice: '' })) }
       } else {
-        const feedback = await writingAssessment(task, response, unit.instructions, isLevel(getRunRow(row.run_id).level) ? getRunRow(row.run_id).level as Level : DEFAULT_LEVEL)
+        const feedback = await writingAssessment(task, response, unit.instructions, level, spanish)
         part = { part: unit.part, title: task.genre, taskId: task.id, points: feedback.criteria.reduce((sum, item) => sum + (item.score ?? 0), 0), max: 20, ...feedback }
       }
       parts.push(part)
@@ -644,7 +742,7 @@ async function buildReport(row: AttemptRow, useAI: boolean): Promise<Report> {
         const [priority, exercise] = perSpeaking[unit.part - 1]
         parts.push({ part: unit.part, title: unit.title, points: null, max: 0, summary: sample ? 'Sample advice for this part.' : 'There is no spoken answer to assess.', strengths: [], priority, exercise, sample })
       }
-      if (sample) parts.unshift({ part: 0, title: 'Speaking assessment', points: 36, max: 60, sample: true, summary: 'Illustrative score only.', strengths: ['A clear answer includes reasons and examples.'], priority: 'Connect your ideas to what your partner says.', exercise: 'Listen to your recording and mark where you justified an opinion.', criteria: SPEAKING_CRITERIA.map(name => ({ name, score: 3, evidence: 'Sample band only. Your voice has not been assessed.', advice: '' })) })
+      if (sample) parts.unshift({ part: 0, title: 'Speaking assessment', points: spec.speakingMax * 0.6, max: spec.speakingMax, sample: true, summary: 'Illustrative score only.', strengths: ['A clear answer includes reasons and examples.'], priority: 'Connect your ideas to what your partner says.', exercise: 'Listen to your recording and mark where you justified an opinion.', criteria: spec.speakingCriteria.map(name => ({ name, score: 3, evidence: 'Sample band only. Your voice has not been assessed.', advice: '' })) })
     } else {
       const audio = new Map<string, string>()
       let audioLength = 0
@@ -667,17 +765,18 @@ async function buildReport(row: AttemptRow, useAI: boolean): Promise<Report> {
         audioLength += media.file.length
         audio.set(turn.id, 'data:' + media.info.mime + ';base64,' + media.file.toString('base64'))
       }
-      const level = isLevel(getRunRow(row.run_id).level) ? getRunRow(row.run_id).level as Level : DEFAULT_LEVEL
-      const result = await speakingAssessment(units, turns!, audio, level)
+      const { partNotes, spanishPartNotes, ...result } = await speakingAssessment(units, turns!, audio, level, spanish)
       // Each level weights its own criteria and reports its own maximum.
-      const weights = levelOf(level).speakingWeights
+      const weights = spec.speakingWeights
       const points = result.criteria.some(item => item.score === null) ? null : result.criteria.reduce((sum, item) => sum + (item.score ?? 0) * (weights[item.name] ?? 0), 0)
-      parts.push({ part: 0, title: 'Speaking assessment', max: levelOf(level).speakingMax, points, ...result })
+      parts.push({ part: 0, title: 'Speaking assessment', max: spec.speakingMax, points, ...result })
       for (const unit of units) {
         const answered = candidate.some(turn => turn.part === unit.part)
-        const item = answered ? result.partNotes.find(note => note.part === unit.part) : undefined
+        const item = answered ? partNotes.find(note => note.part === unit.part) : undefined
+        const localized = answered ? spanishPartNotes?.find(note => note.part === unit.part) : undefined
         const [priority, exercise] = perSpeaking[unit.part - 1]
-        parts.push({ part: unit.part, title: unit.title, points: null, max: 0, summary: item?.evidence || (answered ? 'Review your turns for this part in the transcript.' : 'There is no spoken answer to assess.'), strengths: item?.strength ? [item.strength] : [], priority: item?.priority || priority, exercise: item?.exercise || exercise })
+        parts.push({ part: unit.part, title: unit.title, points: null, max: 0, summary: item?.evidence || (answered ? 'Review your turns for this part in the transcript.' : 'There is no spoken answer to assess.'), strengths: item?.strength ? [item.strength] : [], priority: item?.priority || priority, exercise: item?.exercise || exercise,
+          spanish: localized ? { summary: localized.evidence, strengths: localized.strength ? [localized.strength] : [], priority: localized.priority, exercise: localized.exercise } : undefined })
       }
     }
   } else {
@@ -685,7 +784,7 @@ async function buildReport(row: AttemptRow, useAI: boolean): Promise<Report> {
   }
 
   const skills = scoresFor(units, parts)
-  return { parts, skills, ...overallScore(skills), attemptedAt: row.submitted_at ?? now(), turns, sample }
+  return { parts, skills, ...levelOverall(level, skills), attemptedAt: row.submitted_at ?? now(), turns, sample }
 }
 
 export function reviseWriting(id: string, part: number, timed: boolean) {

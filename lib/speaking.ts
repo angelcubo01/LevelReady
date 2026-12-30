@@ -55,8 +55,8 @@ export const demoExchanges: Record<string, string[]> = {
   ],
 }
 
-export function demoReply(phase: Phase, previous: string[]) {
-  const options = demoExchanges[phase.id]
+export function demoReply(phase: Phase, previous: string[], exchanges = demoExchanges) {
+  const options = exchanges[phase.id]
   if (!options) throw new Error('No demo partner for this turn.')
   const index = previous.filter(text => options.includes(text)).length % options.length
   return { text: options[index], key: 'partner-' + phase.id + '-' + index }

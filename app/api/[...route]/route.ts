@@ -2,7 +2,7 @@ import { deleteExam } from '../../../lib/delete-exam'
 import { printable } from '../../../lib/print'
 import { transfer } from '../../../lib/transfers'
 import { features } from '../../../lib/features'
-import { LEVEL_IDS } from '../../../lib/levels'
+import { LEVEL_IDS, maxParts, partCount, type Level } from '../../../lib/levels'
 import { partsOnly } from '../../../lib/multiacademy/limits'
 import { hasSavedKey, setApiKey } from '../../../lib/credentials'
 import { NextResponse, type NextRequest } from 'next/server'
@@ -11,19 +11,24 @@ import { AppError, getUsage, PRICE_DATE, run, setBudget, toJson } from '../../..
 import { adminModels, catalogue, chooseModels, refreshAdminModels, refreshCatalogue, selectedModels, setAdminModels } from '../../../lib/models'
 import { jobIds } from '../../../lib/catalogue'
 import { aiUsable, hasKey } from '../../../lib/ai'
-import { PAPERS, type Scope } from '../../../lib/exam'
+import type { Scope } from '../../../lib/exam'
 import { openMedia, removeAttemptMedia } from '../../../lib/media'
-import { markStudentWork, sendToTeacher, claimPlay, createRun, estimate, getAttempt, getAttemptRow, getRun, listRuns, resetExamAttempt, retryGrade, retryRun, reuseRun, reviseWriting, saveAttempt, skillProgress, startAttempt, submitAttempt } from '../../../lib/runs'
+import { markStudentWork, sendToTeacher, claimPlay, createRun, estimate, getAttempt, getAttemptRow, getRun, listRuns, resetExamAttempt, retryGrade, retryRun, reuseRun, reviseWriting, saveAttempt, skillProgress, startAttempt, submitAttempt, translateSavedFeedback } from '../../../lib/runs'
 import { cleanupVoice, closeAttemptVoice, saveCandidateTurn, startVoice, voicePrompt, voiceReply } from '../../../lib/voice'
 import { AuthenticationError } from '../../../lib/multiacademy/auth'
 import { customerMessage, type Audience } from '../../../lib/customer-messages'
+import { STUDENT_LOCALES, type StudentLocale } from '../../../lib/student-locale'
+import { studentText } from '../../../lib/student-text'
+import { setStudentLanguage, studentLanguage } from '../../../lib/multiacademy/student-language'
 import { formerDemoDatabase, liveWorkspace, personalWorkspace, requirePersonalLibrary, requireSignedIn, requireWorkspaceOwner, sessionCookie, workspaceAuth } from '../../../lib/multiacademy/workspace'
 import { withPractice, type PracticeContext } from '../../../lib/multiacademy/practice-context'
 import { platformAcademies, platformChange, requirePlatformAdministrator } from '../../../lib/multiacademy/platform-admin'
 import { academyAccounts, changeAccount } from '../../../lib/multiacademy/accounts'
 import { adminInsights } from '../../../lib/multiacademy/insights'
 import { billingStatus, creditInput, realSpend, saveAdminKey, saveCredit } from '../../../lib/multiacademy/openai-billing'
-import { academyGroups, changeGroup, markInput, sendExam, sentList, sharedLibrary, studentAttempt, studentLibrary, studentRun, teacherAct, teacherOverview, teacherView } from '../../../lib/multiacademy/teaching'
+import { academyGroups, changeGroup, markInput, sendExam, sentList, studentAttempt, studentLibrary, studentRun, teacherAct, teacherOverview, teacherView } from '../../../lib/multiacademy/teaching'
+import { accessList, assignedList, copyToMine, libraryForRun, libraryList, libraryPage, previewLibrary, openToStudents, setAccess, setGroupGeneration, startAssigned } from '../../../lib/multiacademy/library-access'
+import { studentGenerationBlocked } from '../../../lib/multiacademy/limits'
 import { markRead, notifications } from '../../../lib/multiacademy/relations'
 
 export const runtime = 'nodejs'
@@ -33,12 +38,12 @@ type Context = { params: Promise<{ route: string[] }> }
 const paperType = z.enum(['reading', 'writing', 'listening', 'speaking'])
 const scopeType = z.object({
   mode: z.enum(['exam', 'paper', 'exercise', 'review']),
-  paper: paperType.optional(), part: z.number().int().min(1).max(7).optional(),
+  paper: paperType.optional(), part: z.number().int().min(1).max(maxParts).optional(),
   focus: z.string().max(250).optional(),
 }).superRefine((scope, context) => {
   const valid = scope.mode === 'exam' ? !scope.paper && !scope.part
     : scope.mode === 'paper' ? Boolean(scope.paper && scope.part === undefined)
-    : Boolean(scope.paper && scope.part && scope.part <= PAPERS[scope.paper].parts.length)
+    : Boolean(scope.paper && scope.part && LEVEL_IDS.some(level => scope.part! <= partCount(level, scope.paper!)))
   if (!valid) context.addIssue({ code: 'custom', message: 'Select a valid paper and part.' })
 })
 const draftType = z.object({ answers: z.record(z.string().max(100), z.string().max(9000)), marked: z.array(z.string().max(100)).max(150) })
@@ -85,18 +90,29 @@ function audienceOf(request: NextRequest): Audience {
   return user.role === 'SUPER_ADMIN' ? 'platform' : user.role === 'ACADEMY_ADMIN' ? 'academy' : user.role === 'TEACHER' ? 'teacher' : 'student'
 }
 
+function errorLocale(request?: NextRequest): StudentLocale {
+  const token = request?.cookies.get(sessionCookie)?.value
+  if (!token) return 'en'
+  try {
+    if (!liveWorkspace() && !personalWorkspace()) return 'en'
+    const user = workspaceAuth().session(token)
+    return user ? studentLanguage(user.id) : 'en'
+  } catch { return 'en' }
+}
+
 function failed(error: unknown, request?: NextRequest) {
+  const locale = errorLocale(request)
   if (error instanceof AppError || error instanceof AuthenticationError) {
     const code = error instanceof AppError ? error.code : 'authentication'
     const text = code === 'authentication' || !request ? error.message : customerMessage(error.message, error.status, code, audienceOf(request))
-    return json({ error: text, code }, error.status)
+    return json({ error: studentText(locale, text), code }, error.status)
   }
-  if (error instanceof z.ZodError || error instanceof SyntaxError) return json({ error: 'Check your details and try again.' }, 400)
+  if (error instanceof z.ZodError || error instanceof SyntaxError) return json({ error: studentText(locale, 'Check your details and try again.') }, 400)
   console.error('[B2] Application error', error instanceof Error ? error.message : 'unexpected')
-  return json({ error: 'The operation failed. Your previous progress is saved.' }, 500)
+  return json({ error: studentText(locale, 'The operation failed. Your previous progress is saved.') }, 500)
 }
 
-function workspaceAccess(request: NextRequest, entity: string): { restricted: boolean; context?: PracticeContext; teacher?: boolean } {
+function workspaceAccess(request: NextRequest, entity: string): { restricted: boolean; context?: PracticeContext; teacher?: boolean; level?: Level; studentId?: string } {
   const live = liveWorkspace()
   const workspace = personalWorkspace()
   if (!live && !workspace) return { restricted: false }
@@ -107,7 +123,10 @@ function workspaceAccess(request: NextRequest, entity: string): { restricted: bo
   if (!user.academyId || (user.role !== 'STUDENT' && user.role !== 'TEACHER')) throw new AppError(403, 'This account does not have a practice library.')
   if (!live && workspace) requirePersonalLibrary(workspace)
   // The default exam level comes from the signed-in account. Only a teacher may choose another per exam.
-  return { restricted: true, teacher: user.role === 'TEACHER', context: live ? { userId: user.id, academyId: user.academyId, level: user.level } : undefined }
+  return {
+    restricted: true, teacher: user.role === 'TEACHER', level: user.level, studentId: user.role === 'STUDENT' ? user.id : undefined,
+    context: live ? { userId: user.id, academyId: user.academyId, studentLevel: user.role === 'STUDENT' ? user.level : undefined } : undefined,
+  }
 }
 
 async function workspaceSession(request: NextRequest, action?: string) {
@@ -125,6 +144,11 @@ async function workspaceSession(request: NextRequest, action?: string) {
     const response = json({ signedIn: true })
     response.cookies.set(sessionCookie, session.token, { ...cookie, expires: new Date(session.expiresAt) })
     return response
+  }
+  if (action === 'language') {
+    const user = workspace ? requireWorkspaceOwner(workspace, token) : requireSignedIn(token)
+    const input = z.object({ language: z.enum(STUDENT_LOCALES) }).strict().parse(await body(request))
+    return json(setStudentLanguage(user, input.language))
   }
   if (action === 'change-password') {
     const user = workspace ? requireWorkspaceOwner(workspace, token, true) : requireSignedIn(token, true)
@@ -145,18 +169,47 @@ async function teachingRequest(request: NextRequest, entity: string, id?: string
   if (request.method !== 'GET' && !request.headers.get('origin')) throw new AppError(403, 'This request origin is not allowed.')
   const user = requireSignedIn(request.cookies.get(sessionCookie)?.value ?? '')
   if (entity === 'notifications') {
-    if (request.method === 'GET') return json(notifications(user.id))
+    const level = user.role === 'STUDENT' ? user.level : undefined
+    const locale = level ? studentLanguage(user.id) : 'en'
+    if (request.method === 'GET') return json(notifications(user.id, level, locale))
     const input = z.object({ id: z.string().max(100).optional() }).parse(await body(request))
-    markRead(user.id, input.id)
-    return json(notifications(user.id))
+    markRead(user.id, input.id, level)
+    return json(notifications(user.id, level, locale))
+  }
+  const parts = request.nextUrl.pathname.split('/').filter(Boolean)
+  // Students: material a teacher opened for them. /api/teaching/assigned   /api/teaching/assigned/<access>/start
+  if (id === 'assigned') {
+    if (request.method === 'GET' && !action) return json(assignedList(user))
+    if (request.method === 'POST' && action && parts[4] === 'start') return json(await startAssigned(user, action))
+    throw new AppError(404, 'Route not found.')
   }
   // Teachers: everything below is theirs.
   if (request.method === 'GET' && !id) return json(teacherOverview(user))
   if (request.method === 'GET' && id === 'sent') return json(sentList(user))
-  if (request.method === 'GET' && id === 'library') return json(sharedLibrary(user))
+  // The shared library of every academy. /api/teaching/library?level&kind&paper&part   /api/teaching/library/<item>/copy
+  if (id === 'library') {
+    if (request.method === 'GET' && !action) {
+      const query = Object.fromEntries(request.nextUrl.searchParams)
+      return json(query.page !== undefined ? await libraryPage(user, query) : await libraryList(user, query))
+    }
+    if (request.method === 'GET' && action && parts[4] === 'preview') return json(previewLibrary(user, action))
+    if (request.method === 'POST' && action === 'open') return json(await openToStudents(user, await body(request)))
+    if (request.method === 'GET' && action === 'run' && parts[4]) return json(await libraryForRun(user, parts[4]))
+    if (request.method === 'POST' && action && parts[4] === 'copy') return json(await copyToMine(user, action, await body(request)), 201)
+    throw new AppError(404, 'Route not found.')
+  }
+  // What the teacher opened to students. /api/teaching/access   /api/teaching/access/<id> {open}
+  if (id === 'access') {
+    if (request.method === 'GET' && !action) return json(accessList(user))
+    if (request.method === 'POST' && action) return json(setAccess(user, action, z.object({ open: z.boolean() }).parse(await body(request)).open))
+    throw new AppError(404, 'Route not found.')
+  }
+  // /api/teaching/groups/<group>/generation {allowed}
+  if (id === 'groups' && request.method === 'POST' && action && parts[4] === 'generation') {
+    return json(setGroupGeneration(user, action, z.object({ allowed: z.boolean() }).parse(await body(request)).allowed))
+  }
   if (request.method === 'GET' && id && action === 'runs') return json(studentLibrary(user, id))
   // /api/teaching/<student>/run/<id>   /api/teaching/<student>/attempt/<id>   /api/teaching/<student>/mark/<attempt>
-  const parts = request.nextUrl.pathname.split('/').filter(Boolean)
   if (request.method === 'GET' && id && action === 'run' && parts[4]) return json(studentRun(user, id, parts[4]))
   if (request.method === 'GET' && id && action === 'attempt' && parts[4]) return json(studentAttempt(user, id, parts[4]))
   // Recordings and images belong to the student, so the teacher opens them through the student.
@@ -179,7 +232,7 @@ async function adminRequest(request: NextRequest, entity: string) {
     if (request.method === 'GET') return json(platformAcademies(user, month))
     if (request.method === 'POST') {
       const updated = await platformChange(user, payload, month)
-      return json({ ...platformAcademies(user, updated.month), academyId: updated.academyId })
+      return json({ ...platformAcademies(user, updated.month), academyId: updated.academyId, emailSent: 'emailSent' in updated ? updated.emailSent : undefined })
     }
   }
   if (entity === 'insights' && request.method === 'GET') {
@@ -232,11 +285,11 @@ export async function GET(request: NextRequest, { params }: Context) {
     if (['teaching', 'notifications'].includes(entity)) return await teachingRequest(request, entity, id, (await params).route[2])
     const access = workspaceAccess(request, entity)
     return await withPractice(access.context, async () => {
-      if (entity === 'print' && id) return printable(id, request.nextUrl.searchParams.get('mode') ?? 'blank')
+      if (entity === 'print' && id) return printable(id, request.nextUrl.searchParams.get('mode') ?? 'blank', access.studentId ? studentLanguage(access.studentId) : 'en')
       if (entity === 'models') return json(catalogue())
       if (entity === 'studio-status') {
         cleanupVoice()
-        if (access.restricted) return json({ ai: aiUsable(), partsOnly: partsOnly() })
+        if (access.restricted) return json({ ai: aiUsable(), partsOnly: partsOnly(), canGenerate: !studentGenerationBlocked(), level: access.level })
         return json({ app: 'LevelReady', ai: hasKey(), savedKey: hasSavedKey(), usage: getUsage(), pricesAsOf: PRICE_DATE, models: selectedModels() })
       }
       if (entity === 'runs') return json(id ? getRun(id) : listRuns())
@@ -271,7 +324,7 @@ export async function POST(request: NextRequest, { params }: Context) {
         const input = z.object({ scope: scopeType, source: z.enum(['demo', 'ai']), level: z.enum(LEVEL_IDS).optional() }).parse(await body(request))
         // A teacher teaches classes at several levels, so they choose the level of each exam they make.
         // A student always practises the level their academy gave them, whatever the request says.
-        const level = access.teacher && input.level ? input.level : access.context?.level
+        const level = access.teacher && input.level ? input.level : access.level
         return json(createRun(input.scope, input.source, level), 201)
       }
       if (entity === 'estimate') {
@@ -292,7 +345,7 @@ export async function POST(request: NextRequest, { params }: Context) {
       }
       if (entity === 'runs' && id) {
         if (action === 'retry') {
-          const { paper, part } = z.object({ paper: paperType, part: z.number().int().min(1).max(7) }).strict().parse(await body(request))
+          const { paper, part } = z.object({ paper: paperType, part: z.number().int().min(1).max(maxParts) }).strict().parse(await body(request))
           return json(retryRun(id, paper, part))
         }
         if (action === 'start') {
@@ -305,8 +358,12 @@ export async function POST(request: NextRequest, { params }: Context) {
         }
       }
       if (entity === 'attempts' && id) {
+        if (action === 'translate-feedback') {
+          if (!access.studentId || studentLanguage(access.studentId) !== 'es') throw new AppError(403, 'Only students using Spanish can translate feedback.')
+          return json(await translateSavedFeedback(id))
+        }
         if (action === 'reset') {
-          const { part } = z.object({ part: z.number().int().min(1).max(7).optional() }).strict().parse(await body(request))
+          const { part } = z.object({ part: z.number().int().min(1).max(maxParts).optional() }).strict().parse(await body(request))
           return json(resetExamAttempt(id, part), 201)
         }
         if (action === 'play') {
@@ -324,7 +381,7 @@ export async function POST(request: NextRequest, { params }: Context) {
           return json(response)
         }
         if (action === 'mark-ai') {
-          if (!aiUsable()) throw new AppError(403, 'AI is unavailable for your account or academy.', 'credential')
+          if (!aiUsable()) throw new AppError(403, access.restricted ? 'AI is unavailable for your account or academy.' : 'Add an OpenAI API key in Settings to get AI feedback.', 'credential')
           const attempt = getAttempt(id)
           if (attempt.state !== 'graded' || attempt.source !== 'demo' || !attempt.report?.sample) throw new AppError(409, 'Choose a saved sample report.')
           return json(submitAttempt(id, undefined, [], true))

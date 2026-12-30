@@ -12,7 +12,7 @@ test('multiacademy migration is idempotent and preserves legacy data', () => {
     migrateMultiacademy(db)
     migrateMultiacademy(db)
     assert.equal(db.prepare('SELECT id FROM runs').get()?.id, 'existing')
-    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM multiacademy_migrations').get()?.n, 9)
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM multiacademy_migrations').get()?.n, 10)
     assert.equal(db.prepare('PRAGMA user_version').get()?.user_version, 3)
   } finally { db.close() }
 })

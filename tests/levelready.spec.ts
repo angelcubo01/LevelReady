@@ -1,5 +1,44 @@
 import { test, expect } from '@playwright/test'
 
+test('the timer goes below zero and answers stay editable until manual submission', async ({ page }) => {
+  const run = await page.request.post('/api/runs', { data: { scope: { mode: 'exam' }, source: 'demo' } }).then(r => r.json())
+  const path = '/api/runs/' + run.id + '/start'
+  const attempt = await page.request.post(path, { data: { paper: 'reading', timed: true } }).then(r => r.json())
+  const url = '/api/attempts/' + attempt.id
+  let deadline: number | undefined
+  await page.route(url, async route => {
+    const response = await route.fetch()
+    const data = await response.json()
+    deadline ??= data.serverNow + 1500
+    await route.fulfill({ json: { ...data, endsAt: deadline } })
+  })
+  let deliveries = 0
+  page.on('request', request => { if (request.url().endsWith(url + '/submit')) deliveries++ })
+  await page.goto('/?view=attempt&id=' + attempt.id)
+  await page.getByRole('button', { name: 'C effect' }).click()
+  await expect(page.getByRole('timer', { name: 'Time remaining' })).toContainText('00:00')
+  const overtime = page.getByRole('timer', { name: 'Overtime' })
+  await expect(overtime).toContainText('-00:01')
+  await expect(overtime).toContainText('-00:02')
+  const saved = page.waitForResponse(response => response.url().endsWith(url + '/save') && response.ok())
+  const answer = page.getByRole('button', { name: 'B sense' })
+  await answer.click()
+  await saved
+  await page.reload()
+  await expect(overtime).toContainText('-00:')
+  await expect(answer).toHaveAttribute('aria-pressed', 'true')
+  expect(deliveries).toBe(0)
+  await page.getByRole('button', { name: 'Submit', exact: true }).click()
+  await page.getByRole('button', { name: 'Submit now' }).click()
+  const next = page.getByRole('button', { name: /Start next paper/ })
+  await expect(next).toBeVisible()
+  expect(deliveries).toBe(1)
+  expect((await page.request.get(url).then(r => r.json())).answers['reading-1-q1']).toBe('B')
+  expect((await page.request.get('/api/runs/' + run.id).then(r => r.json())).run.attempts).toHaveLength(1)
+  await next.click()
+  await expect(page.getByRole('heading', { name: 'Writing', exact: true })).toBeVisible()
+})
+
 test('full exam, saved answers and reading results', async ({ page }) => {
   await page.goto('/')
   await expect(page).toHaveTitle(/LevelReady/)
@@ -183,7 +222,7 @@ test('retakes stay under the original exam and saved parts open without generati
   await page.locator('.part-group').first().click()
   await page.getByRole('dialog').getByRole('button', { name: 'From exam ' + label + ' Demo' }).click()
   await expect(page.getByText('Ready to practise')).toBeVisible()
-  await expect(page.getByRole('checkbox', { name: 'Set a time limit (8 min)' })).not.toBeChecked()
+  await expect(page.getByRole('checkbox', { name: 'Show countdown (8 min)' })).not.toBeChecked()
   await page.getByRole('button', { name: 'Start' }).click()
   await expect(page.getByRole('timer', { name: 'Elapsed time' })).toBeVisible()
   await expect(page.getByRole('timer', { name: 'Time remaining' })).toHaveCount(0)

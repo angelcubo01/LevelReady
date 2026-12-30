@@ -1,8 +1,9 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
+import type { Level } from '../levels'
 
 /** `actorId` is set when a teacher works inside a student's library: ownership follows
  * `userId`, while AI permission and billing checks follow the person who is acting. */
-export type PracticeContext = { userId: string; academyId: string; actorId?: string; readOnly?: boolean; level?: 'b1' | 'b2' | 'c1' }
+export type PracticeContext = { userId: string; academyId: string; actorId?: string; readOnly?: boolean; studentLevel?: Level }
 const registry = globalThis as typeof globalThis & { b2PracticeContext?: AsyncLocalStorage<PracticeContext | undefined> }
 const context = registry.b2PracticeContext ??= new AsyncLocalStorage<PracticeContext | undefined>()
 

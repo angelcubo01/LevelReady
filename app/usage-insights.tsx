@@ -1,5 +1,7 @@
 'use client'
 
+import { useStudentText } from './student-language'
+
 import { useEffect, useState } from 'react'
 import type { adminInsights } from '../lib/multiacademy/insights'
 import { eur, PAPERS, type Paper } from '../lib/exam'
@@ -62,6 +64,7 @@ function Bars({ rows, format }: { rows: { label: string; value: number }[]; form
 }
 
 export default function UsageInsights({ academyId }: { academyId?: string }) {
+  const { t } = useStudentText()
   const [data, setData] = useState<Insights>()
   const [problem, setProblem] = useState('')
   const [busy, setBusy] = useState(false)
@@ -82,7 +85,7 @@ export default function UsageInsights({ academyId }: { academyId?: string }) {
   useEffect(() => { void load(month) }, [academyId, month])
 
   if (!data) return <section className="surface demo-panel insights" aria-busy={!problem}>
-    {problem ? <p className="notice notice-error" role="alert">{problem}</p> : <p>Loading usage…</p>}
+    {problem ? <p className="notice notice-error" role="alert">{t(problem)}</p> : <p>{t("Loading usage…")}</p>}
   </section>
 
   const { totals, elapsed, days, byKind, byPaper, people, academies, scope } = data
@@ -92,31 +95,31 @@ export default function UsageInsights({ academyId }: { academyId?: string }) {
   const visible = people.filter(person => !search || (person.name + ' ' + person.email + ' ' + person.academy).toLowerCase().includes(search))
   const maxAttempts = Math.max(1, ...people.map(person => person.attempts))
   const tiles = [
-    { label: 'Active accounts', value: String(totals.activeUsers), note: plural(totals.neverSignedIn, 'account') + ' never signed in' },
-    { label: 'Signed in, last 7 days', value: String(totals.signedIn7d), note: Math.round((totals.signedIn7d / activeCount) * 100) + '% of active accounts' },
+    { label: 'Active accounts', value: String(totals.activeUsers), note: String(totals.neverSignedIn) + ' ' + t("never signed in") },
+    { label: 'Signed in, last 7 days', value: String(totals.signedIn7d), note: Math.round((totals.signedIn7d / activeCount) * 100) + t("% of active accounts") },
     { label: 'Learners practising', value: String(totals.learners), note: 'with at least one attempt this month' },
-    { label: 'Attempts', value: String(totals.attempts), note: plural(totals.exams, 'full exam') + ' generated' },
-    { label: 'Spend this month', value: euro(totals.spendMicros), note: totals.budgetMicros ? 'of ' + euro(totals.budgetMicros) + ' budget' : 'No budget set' },
+    { label: 'Attempts', value: String(totals.attempts), note: totals.exams + ' ' + t('Full exams') + ' ' + t("generated") },
+    { label: 'Spend this month', value: euro(totals.spendMicros), note: totals.budgetMicros ? t("of") + ' ' + euro(totals.budgetMicros) + ' ' + t("budget") : t("No budget set") },
   ]
 
   return <div className="insights">
     <section className="surface demo-panel">
       <div className="insight-head">
-        <div><h2>Usage</h2><p className="insight-note">{scope === 'platform' ? 'All academies' : 'Your academy'}. Days are counted in Madrid time, the same as billing.</p></div>
-        <label className="insight-month">Month <input type="month" value={data.month} disabled={busy} onChange={event => event.target.value && setMonth(event.target.value)} /></label>
+        <div><h2>{t("Usage")}</h2><p className="insight-note">{scope === 'platform' ? t("All academies") : t("Your academy")}{t(". Days are counted in Madrid time, the same as billing.")}</p></div>
+        <label className="insight-month">{t("Month")} <input type="month" value={data.month} disabled={busy} onChange={event => event.target.value && setMonth(event.target.value)} /></label>
       </div>
-      {problem && <p className="notice notice-error" role="alert">{problem}</p>}
+      {problem && <p className="notice notice-error" role="alert">{t(problem)}</p>}
       <div className="insight-kpis">{tiles.map(tile => <div className="insight-kpi" key={tile.label}>
-        <span>{tile.label}</span><strong>{tile.value}</strong><small>{tile.note}</small>
+        <span>{t(tile.label)}</span><strong>{tile.value}</strong><small>{t(tile.note)}</small>
       </div>)}</div>
     </section>
 
     {elapsed === 0
-      ? <section className="surface demo-panel"><p>This month has not started yet.</p></section>
+      ? <section className="surface demo-panel"><p>{t("This month has not started yet.")}</p></section>
       : <div className="insight-charts">
         <section className="surface demo-panel insight-chart insight-wide">
-          <h3>Attempts per day</h3>
-          <p>Each bar is one day. Hover a day for its attempts and learners.</p>
+          <h3>{t("Attempts per day")}</h3>
+          <p>{t("Each bar is one day. Hover a day for its attempts and learners.")}</p>
           <Columns label="Attempts per day" format={value => String(Math.round(value))} items={shown.map((day, index) => ({
             label: index === 0 || (index + 1) % 5 === 0 ? String(index + 1) : '',
             title: day.date + ': ' + plural(day.attempts, 'attempt') + ' · ' + plural(day.learners, 'learner'),
@@ -124,8 +127,8 @@ export default function UsageInsights({ academyId }: { academyId?: string }) {
           }))} />
         </section>
         <section className="surface demo-panel insight-chart insight-wide">
-          <h3>Spend per day</h3>
-          <p>Tracked AI usage and recorded expenses, by the day they happened.</p>
+          <h3>{t("Spend per day")}</h3>
+          <p>{t("Tracked AI usage and recorded expenses, by the day they happened.")}</p>
           <Columns label="Spend per day" format={value => eur(value)} items={shown.map((day, index) => ({
             label: index === 0 || (index + 1) % 5 === 0 ? String(index + 1) : '',
             title: day.date + ': ' + euro(day.spendMicros),
@@ -133,49 +136,49 @@ export default function UsageInsights({ academyId }: { academyId?: string }) {
           }))} />
         </section>
         <section className="surface demo-panel insight-chart">
-          <h3>Attempts by paper</h3>
-          <p>Which parts learners are practising.</p>
+          <h3>{t("Attempts by paper")}</h3>
+          <p>{t("Which parts learners are practising.")}</p>
           <Bars format={value => String(value)} rows={byPaper.map(item => ({ label: PAPERS[item.paper as Paper].label, value: item.attempts }))} />
         </section>
         <section className="surface demo-panel insight-chart">
-          <h3>Spend by type</h3>
-          <p>What the money went on this month. Smaller types are grouped into Other.</p>
+          <h3>{t("Spend by type")}</h3>
+          <p>{t("What the money went on this month. Smaller types are grouped into Other.")}</p>
           {byKind.length
             ? <Bars format={euro} rows={byKind.map(item => ({ label: item.kind, value: item.micros }))} />
-            : <p>No spend recorded this month.</p>}
+            : <p>{t("No spend recorded this month.")}</p>}
         </section>
         {scope === 'platform' && <section className="surface demo-panel insight-chart">
-          <h3>Spend by academy</h3>
-          <p>Recorded spend this month, with each academy’s budget beside it.</p>
+          <h3>{t("Spend by academy")}</h3>
+          <p>{t("Recorded spend this month, with each academy’s budget beside it.")}</p>
           {academies.length
             ? <Bars format={euro} rows={academies.map(item => ({ label: item.name + ' (of ' + euro(item.budgetMicros) + ')', value: item.usedMicros }))} />
-            : <p>No academies yet.</p>}
+            : <p>{t("No academies yet.")}</p>}
         </section>}
       </div>}
 
     <section className="surface demo-panel">
-      <h2>People</h2>
-      <p className="insight-note">Sorted by attempts this month. Last sign-in is when each person last signed in.</p>
-      <div className="insight-search"><label>Search<input type="search" value={query} onChange={event => setQuery(event.target.value)} placeholder="Name, email or academy" /></label></div>
+      <h2>{t("People")}</h2>
+      <p className="insight-note">{t("Sorted by attempts this month. Last sign-in is when each person last signed in.")}</p>
+      <div className="insight-search"><label>{t("Search")}<input type="search" value={query} onChange={event => setQuery(event.target.value)} placeholder={t("Name, email or academy")} /></label></div>
       <div className="demo-table-scroll"><table className="demo-table insight-table">
         <thead><tr>
-          <th scope="col">Person</th>
-          {scope === 'platform' && <th scope="col">Academy</th>}
-          <th scope="col">Role</th><th scope="col">Status</th><th scope="col">Last sign-in</th>
-          <th scope="col">Attempts</th><th scope="col">Full exams</th><th scope="col">Spend</th>
+          <th scope="col">{t("Person")}</th>
+          {scope === 'platform' && <th scope="col">{t("Academy")}</th>}
+          <th scope="col">{t("Role")}</th><th scope="col">{t("Status")}</th><th scope="col">{t("Last sign-in")}</th>
+          <th scope="col">{t("Attempts")}</th><th scope="col">{t("Full exams")}</th><th scope="col">{t("Spend")}</th>
         </tr></thead>
         <tbody>{visible.map(person => <tr key={person.id}>
-          <td>{person.name}<br /><small>{person.email}</small></td>
-          {scope === 'platform' && <td>{person.academy}</td>}
-          <td>{roles[person.role] ?? person.role}</td>
-          <td>{person.active ? 'Active' : 'Inactive'}</td>
-          <td>{ago(person.lastLoginAt)}</td>
-          <td><span className="insight-mini" style={{ width: Math.max(2, (person.attempts / maxAttempts) * 72) + 'px' }} aria-hidden="true" />{person.attempts}</td>
-          <td>{person.exams}</td>
-          <td>{euro(person.spendMicros)}</td>
+          <td data-label={t("Person")}>{person.name}<br /><small>{person.email}</small></td>
+          {scope === 'platform' && <td data-label={t("Academy")}>{person.academy}</td>}
+          <td data-label={t("Role")}>{t(roles[person.role] ?? person.role)}</td>
+          <td data-label={t("Status")}>{person.active ? t("Active") : t("Inactive")}</td>
+          <td data-label={t("Last sign-in")}>{ago(person.lastLoginAt, t)}</td>
+          <td data-label={t("Attempts")}><span className="insight-mini" style={{ width: Math.max(2, (person.attempts / maxAttempts) * 72) + 'px' }} aria-hidden="true" />{person.attempts}</td>
+          <td data-label={t("Full exams")}>{person.exams}</td>
+          <td data-label={t("Spend")}>{euro(person.spendMicros)}</td>
         </tr>)}</tbody>
       </table></div>
-      {!visible.length && <p className="insight-note">No one matches this search.</p>}
+      {!visible.length && <p className="insight-note">{t("No one matches this search.")}</p>}
     </section>
   </div>
 }

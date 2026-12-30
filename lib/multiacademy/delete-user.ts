@@ -43,6 +43,12 @@ export function removeUserData(target: RemovableUser) {
     run('DELETE FROM assignments WHERE teacher_id=?', id)
     if (hasTable('teacher_reviews')) run('UPDATE teacher_reviews SET reviewed_by=NULL WHERE reviewed_by=?', id)
     if (hasTable('sent_exams')) run('UPDATE sent_exams SET teacher_id=NULL WHERE teacher_id=?', id)
+    // The shared library keeps everything. Only this person's copies and openings go.
+    if (hasTable('library_copies')) {
+      run(`DELETE FROM library_copies WHERE run_id IN (${runs})`, id)
+      run('DELETE FROM library_access_students WHERE student_id=?', id)
+      run('UPDATE library_access SET teacher_id=NULL, closed_at=COALESCE(closed_at,?) WHERE teacher_id=?', new Date().toISOString(), id)
+    }
     run(`DELETE FROM material_links WHERE run_id IN (${runs}) OR original_id IN (${runs})`, id, id)
     run(`DELETE FROM turns WHERE attempt_id IN (${attempts})`, id)
     run(`DELETE FROM voice_sessions WHERE attempt_id IN (${attempts})`, id)

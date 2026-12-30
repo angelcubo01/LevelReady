@@ -3,9 +3,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from 'react'
 import { ArrowRight, Check, Clock3, Headphones, LoaderCircle, Mic, Play, Radio, Square, Volume2 } from 'lucide-react'
 import { formatTime, type Attempt, type Media, type Turn } from '../lib/exam'
-import { speakingPhases, type Phase } from '../lib/speaking'
+import { phaseCaption, phasesFor, photoInstruction, type LevelPhase as Phase } from '../lib/speaking-levels'
 import MicMeter from './mic-meter'
 import { api, message } from './client'
+import { useStudentText } from './student-language'
 
 type Capture = {
   recorder: MediaRecorder
@@ -23,7 +24,8 @@ function readLocal(id: string) {
 }
 
 export default function SpeakingPanel({ attempt, managed = false, beforeSubmit }: Props) {
-  const phases = useMemo(() => speakingPhases(attempt.units), [attempt.units])
+  const { t } = useStudentText()
+  const phases = useMemo(() => phasesFor(attempt.level, attempt.units), [attempt.level, attempt.units])
   const [index, setIndex] = useState(0)
   const [recording, setRecording] = useState(false)
   const [micReady, setMicReady] = useState(false)
@@ -202,21 +204,21 @@ export default function SpeakingPanel({ attempt, managed = false, beforeSubmit }
         setWaiting('')
         setTurns(items => [...items, response])
         await playUtterance(response.text, response.media, true)
-        if (handsFree && currentStage() && (!attempt.endsAt || attempt.endsAt > Date.now())) await record(current.phase)
+        if (handsFree && currentStage()) await record(current.phase)
       }
     }
     const task = lastUpload.current.catch(() => undefined).then(saving)
     lastUpload.current = task
     try { await task } finally { setWaiting('') }
-  }, [attempt.id, attempt.source, attempt.endsAt, handsFree, record, playUtterance])
+  }, [attempt.id, attempt.source, handsFree, record, playUtterance])
 
   useEffect(() => {
     beforeSubmit.current = async () => {
       generation.current++
       promptAudio.current?.pause()
       if (typeof speechSynthesis !== 'undefined') speechSynthesis.cancel()
-      await stopVoice()
-      await upload(false)
+      setStarted(null)
+      await Promise.all([stopVoice(), upload(false)])
     }
     return () => { beforeSubmit.current = null }
   }, [beforeSubmit, stopVoice, upload])
@@ -224,6 +226,7 @@ export default function SpeakingPanel({ attempt, managed = false, beforeSubmit }
   const next = useCallback(async () => {
     if (advancing.current) return
     generation.current++
+    setStarted(null)
     advancing.current = true; setBusy(true); setError(''); setCaption(''); setWaiting('')
     promptAudio.current?.pause()
     if (typeof speechSynthesis !== 'undefined') speechSynthesis.cancel()
@@ -248,8 +251,12 @@ export default function SpeakingPanel({ attempt, managed = false, beforeSubmit }
       if (seconds <= 0) void next()
     }
     update()
-    const timer = setInterval(update, 350)
-    return () => clearInterval(timer)
+    const timer = setInterval(update, 200)
+    document.addEventListener('visibilitychange', update)
+    return () => {
+      clearInterval(timer)
+      document.removeEventListener('visibilitychange', update)
+    }
   }, [phase, started, next])
 
   async function connect(step: Phase) {
@@ -362,80 +369,82 @@ export default function SpeakingPanel({ attempt, managed = false, beforeSubmit }
     finally { setBusy(false) }
   }
 
-  if (done || !phase || !task) return <div className="surface empty"><Check size={26} /><h2>Speaking complete</h2><p>Submit this paper to review your transcript and marks.</p></div>
+  if (done || !phase || !task) return <div className="surface empty"><Check size={26} /><h2>{t("Speaking complete")}</h2><p>{t("Submit this paper to review your transcript and marks.")}</p></div>
   const collaborative = phase.part === 3
   const dialogue = phase.kind === 'dialogue'
   const automatic = dialogue && handsFree && recordedMode
   const deviceStatus = speaker ? speaker + ' speaking' : waiting || (live ? liveState : recording ? 'Recording' : micReady ? 'Microphone ready' : 'Microphone')
   const photosFrom = phase.photoFrom ?? 0
+  const instruction = photoInstruction(attempt.level, phase)
   return <section className="speaking-area">
     <div className="speaking-progress">
-      <span className="paper-icon speaking"><Mic size={22} /></span><div><h2>Part {phase.part} · {unit?.title}</h2><p>Turn {index + 1} of {phases.length} · {phase.label}</p></div>
+      <span className="paper-icon speaking"><Mic size={22} /></span><div><h2>{t('Part {n}', { n: phase.part })} · {t(unit?.title ?? '')}</h2><p>{t('Turn {n} of {total}', { n: index + 1, total: phases.length })} · {t(phase.label)}</p></div>
       <span className="time-badge" role="timer"><Clock3 size={17} />{formatTime(started ? remaining : phase.seconds)}</span>
     </div>
-    {error && <div className="notice notice-error" role="alert">{error}</div>}
+    {error && <div className="notice notice-error" role="alert">{t(error)}</div>}
     <div className="speaking-grid">
       <article className="surface speaking-prompt">
         {collaborative ? <>
-          <div className="task-caption"><span className="eyebrow">PART 3 · COLLABORATIVE TASK</span>
-            <span>2 minutes to discuss · 1 minute to decide</span></div>
-          {unit?.instructions && phase.kind === 'prepare' && <p>{unit.instructions}</p>}
+          <div className="task-caption"><span className="eyebrow">{t('PART {n} · COLLABORATIVE TASK', { n: phase.part })}</span>
+            <span>{t('2 minutes to discuss · 1 minute to decide')}</span></div>
+          {unit?.instructions && phase.kind === 'prepare' && <p lang="en">{unit.instructions}</p>}
           <p className="task-instruction" aria-live="polite">{phase.kind === 'prepare'
-            ? 'Take 15 seconds to look at the question and the five ideas.'
-            : phase.index === 1 ? 'Talk together about the question in the centre. Consider each idea.' : phase.prompt}</p>
+            ? t('Take 15 seconds to look at the question and the five ideas.')
+            : phase.index === 1 ? t('Talk together about the question in the centre. Consider each idea.') : <span lang="en">{phase.prompt}</span>}</p>
           <SpiderDiagram question={task.question} ideas={task.ideas}/>
         </> : <>
-          <span className="eyebrow">{phase.part === 2 ? 'PHOTOGRAPHS · SET ' + (photosFrom === 0 ? 1 : 2) : 'EXAMINER QUESTION'}</span>
-          <h2 className={phase.part === 2 ? 'photo-question' : ''} lang="en">{phase.prompt}</h2>
-          {phase.part === 2 && phase.index === 0 && <p>Compare the two photographs and answer the question. You have one minute.</p>}
+          <span className="eyebrow">{phase.photoCount && phase.photoCount > 1 ? t('PHOTOGRAPHS · SET {n}', { n: photosFrom ? 2 : 1 }) : t(phaseCaption(attempt.level, phase))}</span>
+          <h2 className={phase.photoCount ? 'photo-question' : ''} lang="en">{phase.prompt}</h2>
+          {instruction && <p lang="en">{instruction}</p>}
         </>}
-        {task.visuals.length > 0 && <div className="photo-pair">
-          {task.visuals.slice(photosFrom, photosFrom + 2).map((photo, picture) =>
+        {phase.photoCount && task.visuals.length > 0 && <div className={'photo-pair photos-' + phase.photoCount} lang="en">
+          {task.visuals.slice(photosFrom, photosFrom + phase.photoCount).map((photo, picture) =>
             photo.quadrant !== undefined
               ? <div key={picture} className={'exam-photo quadrant q' + photo.quadrant} style={{ backgroundImage: 'url(' + photo.url + ')' }} role="img" aria-label={task.photos[photosFrom + picture]} />
               : <img key={picture} className="exam-photo" src={photo.url} alt={task.photos[photosFrom + picture]} />)}
         </div>}
       </article>
       <aside className="surface speaking-controls">
-        <div className="speaking-device"><span className={'device-icon ' + (recording ? 'recording' : '')}><Mic size={24} /></span><strong aria-live="polite">{deviceStatus}</strong></div>
+        <div className="speaking-device"><span className={'device-icon ' + (recording ? 'recording' : '')}><Mic size={24} /></span><strong aria-live="polite">{t(deviceStatus)}</strong></div>
         {micReady && stream.current && <MicMeter input={stream.current} automatic={automatic && recording && !busy} onSilence={() => { if (capture.current) void recordedAction() }} />}
-        {dialogue && attempt.source === 'ai' && started === null && <div className="voice-modes" role="group" aria-label="Conversation mode">
-          <button type="button" disabled={busy} aria-pressed={recordedMode} onClick={() => setRecordedMode(true)}>Economy</button>
-          <button type="button" disabled={busy} aria-pressed={!recordedMode} onClick={() => setRecordedMode(false)}>Live voice</button>
+        {dialogue && attempt.source === 'ai' && started === null && <div className="voice-modes" role="group" aria-label={t("Conversation mode")}>
+          <button type="button" disabled={busy} aria-pressed={recordedMode} onClick={() => setRecordedMode(true)}>{t("Economy")}</button>
+          <button type="button" disabled={busy} aria-pressed={!recordedMode} onClick={() => setRecordedMode(false)}>{t("Live voice")}</button>
         </div>}
-        <p>{attempt.source === 'demo' ? (dialogue ? 'Practise with scripted replies.' : 'Record and play back your voice.') + (managed ? ' Your recordings are private to you and your teacher.' : ' Recordings stay local unless you choose AI marking.')
-          : !dialogue ? 'Listen to the examiner, then take your turn.'
-          : recordedMode ? (managed ? 'Your partner answers after each turn.' : 'Short replies based on your transcript. No live call.') : (managed ? 'Speak freely and interrupt naturally, like a real conversation.' : 'Speak freely and interrupt naturally. Live API charges apply.')}</p>
-        {dialogue && recordedMode && <label className="voice-auto"><input type="checkbox" checked={handsFree} disabled={busy} onChange={event => setHandsFree(event.target.checked)} />Hands-free turns</label>}
-        {automatic && <small className="voice-hint">Pause for about two seconds to let your partner speak. The mic resumes afterwards.</small>}
+        <p>{attempt.source === 'demo' ? t(dialogue ? 'Practise with scripted replies.' : 'Record and play back your voice.') + ' ' + t(managed ? 'Your recordings are private to you and your teacher.' : 'Recordings stay local unless you choose AI marking.')
+          : t(!dialogue ? 'Listen to the examiner, then take your turn.'
+          : recordedMode ? (managed ? 'Your partner answers after each turn.' : 'Short replies based on your transcript. No live call.') : (managed ? 'Speak freely and interrupt naturally, like a real conversation.' : 'Speak freely and interrupt naturally. Live API charges apply.'))}</p>
+        {dialogue && recordedMode && <label className="voice-auto"><input type="checkbox" checked={handsFree} disabled={busy} onChange={event => setHandsFree(event.target.checked)} />{t("Hands-free turns")}</label>}
+        {automatic && <small className="voice-hint">{t('Pause for about two seconds to let your partner speak. The mic resumes afterwards.')}</small>}
         {dialogue && speaker === 'Partner' && <button className="btn btn-primary wide" onClick={() => {
           promptAudio.current?.pause()
           if (typeof speechSynthesis !== 'undefined') speechSynthesis.cancel()
-        }}><Mic size={16}/>{handsFree ? 'Your turn' : 'Stop reply'}</button>}
-        {!strict && caption && <blockquote className="partner-caption"><strong>Partner</strong>{caption}</blockquote>}
-        {phase.kind !== 'prepare' && !micReady && <button className="btn btn-outline wide" onClick={() => { setError(''); void ensureMic().catch(e => setError(message(e))) }}><Mic size={17} />Test microphone</button>}
-        {started === null && <button className="btn btn-primary wide" disabled={busy} onClick={() => void begin(phase)}>{busy ? <LoaderCircle size={17} className="spin" /> : <Play size={17} />}{phase.kind === 'prepare' ? 'Start preparation' : 'Start turn'}</button>}
-        {started !== null && !speaker && (phase.kind === 'answer' || phase.kind === 'dialogue' && recordedMode) && <button className="btn btn-outline wide" disabled={busy} onClick={() => void recordedAction()}>{recording ? <Square size={16} /> : <Mic size={16} />}{recording ? 'End my turn' : 'Record my answer'}</button>}
-        {connecting && <span className="notice"><LoaderCircle size={16} className="spin" /> Connecting…</span>}
-        {live && <span className="pill live-pill"><Radio size={16} /> Live</span>}
-        {dialogue && started !== null && attempt.source === 'ai' && !recordedMode && <button className="text-button" disabled={busy || connecting} onClick={() => { setRecordedMode(true); void stopVoice() }}>Use recorded turns</button>}
-        {!strict && <button className="text-button" disabled={busy || recording || !!speaker || live} onClick={() => void replayQuestion(phase)}><Volume2 size={16} /> Play question</button>}
-        <button className="btn btn-outline wide" disabled={busy && !started} onClick={() => void next()}>{phase.kind === 'prepare' ? 'Go to discussion' : 'Continue'} <ArrowRight size={17} /></button>
+        }}><Mic size={16}/>{t(handsFree ? 'Your turn' : 'Stop reply')}</button>}
+        {!strict && caption && <blockquote className="partner-caption"><strong>{t('Partner')}</strong><span lang="en">{caption}</span></blockquote>}
+        {phase.kind !== 'prepare' && !micReady && <button className="btn btn-outline wide" onClick={() => { setError(''); void ensureMic().catch(e => setError(message(e))) }}><Mic size={17} />{t("Test microphone")}</button>}
+        {started === null && <button className="btn btn-primary wide" disabled={busy} onClick={() => void begin(phase)}>{busy ? <LoaderCircle size={17} className="spin" /> : <Play size={17} />}{t(phase.kind === 'prepare' ? 'Start preparation' : 'Start turn')}</button>}
+        {started !== null && !speaker && (phase.kind === 'answer' || phase.kind === 'dialogue' && recordedMode) && <button className="btn btn-outline wide" disabled={busy} onClick={() => void recordedAction()}>{recording ? <Square size={16} /> : <Mic size={16} />}{t(recording ? 'End my turn' : 'Record my answer')}</button>}
+        {connecting && <span className="notice"><LoaderCircle size={16} className="spin" /> {t('Connecting…')}</span>}
+        {live && <span className="pill live-pill"><Radio size={16} /> {t('Live')}</span>}
+        {dialogue && started !== null && attempt.source === 'ai' && !recordedMode && <button className="text-button" disabled={busy || connecting} onClick={() => { setRecordedMode(true); void stopVoice() }}>{t('Use recorded turns')}</button>}
+        {!strict && <button className="text-button" disabled={busy || recording || !!speaker || live} onClick={() => void replayQuestion(phase)}><Volume2 size={16} /> {t('Play question')}</button>}
+        <button className="btn btn-outline wide" disabled={busy && !started} onClick={() => void next()}>{t(phase.kind === 'prepare' ? 'Go to discussion' : 'Continue')} <ArrowRight size={17} /></button>
         <audio ref={remoteAudio} autoPlay />
       </aside>
     </div>
-    {!strict && turns.length > 0 && <div className="surface speech-turns"><h2><Headphones size={19} /> Your turns</h2>{turns.map(turn => <div key={turn.id} className="speech-row"><strong>{turn.role === 'candidate' ? 'You' : turn.role === 'partner' ? 'Partner' : 'Examiner'} · Part {turn.part}</strong>{turn.text && <p lang="en">{turn.text}</p>}{turn.media && <audio src={turn.media.url} controls />}</div>)}</div>}
+    {!strict && turns.length > 0 && <div className="surface speech-turns"><h2><Headphones size={19} /> {t('Your turns')}</h2>{turns.map(turn => <div key={turn.id} className="speech-row"><strong>{t(turn.role === 'candidate' ? 'You' : turn.role === 'partner' ? 'Partner' : 'Examiner')} · {t('Part {n}', { n: turn.part })}</strong>{turn.text && <p lang="en">{turn.text}</p>}{turn.media && <audio src={turn.media.url} controls />}</div>)}</div>}
   </section>
 }
 
 function SpiderDiagram({ question, ideas }: { question: string; ideas: string[] }) {
+  const { t } = useStudentText()
   // The six cards share a three-row grid. Lines run behind the cards to their centres.
-  return <figure className="spider" aria-label="Discussion diagram">
+  return <figure className="spider" aria-label={t("Discussion diagram")}>
     <svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
       {[[14, 16.67], [86, 16.67], [14, 50], [86, 50], [50, 83.33]].map(([x, y], i) =>
         <line key={i} x1={50} y1={i < 2 ? 16.67 : 33.33} x2={x} y2={y} vectorEffect="non-scaling-stroke" />)}
     </svg>
-    <figcaption>{question}</figcaption>
-    {ideas.map((idea, index) => <div key={index} className={'spider-node node-' + index}>{idea}</div>)}
+    <figcaption lang="en">{question}</figcaption>
+    {ideas.map((idea, index) => <div key={index} className={'spider-node node-' + index} lang="en">{idea}</div>)}
   </figure>
 }

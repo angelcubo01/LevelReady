@@ -111,7 +111,7 @@ export function adminInsights(user: Identity, rawMonth?: string | null, onlyAcad
   const activeAccounts = accounts.filter(person => person.active)
   const cutoff = Date.now() - 7 * DAY
   const academies = platform ? overview.map(item => ({
-    id: item.id, name: item.name, active: item.active,
+    id: item.id, name: item.name, active: item.active, aiEnabled: Boolean(item.credential?.active),
     users: activeAccounts.filter(person => person.academyId === item.id).length,
     attempts: attemptsByAcademy.get(item.id) ?? 0,
     budgetMicros: item.monthlyBudgetMicros, usedMicros: item.usedMicros,

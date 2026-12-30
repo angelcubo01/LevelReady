@@ -155,7 +155,7 @@ In Listening practice, you can change the speed from 0.8× to 1.2× without usin
 - **Full exams** are numbered in the order they were created. Retakes keep the original number. Standalone practice has its own numbering. You can resume a paper or retake the same material without generating it again.
 - **Reset part** and **Reset entire paper** appear after marking. Confirm to start a fresh timer with the same material. Other parts keep their answers.
 - **Practice by part** lets you choose an exercise or a whole paper. Use the demo, generate new material or reuse a saved exam. These sessions do not change your exam results. Under **My practice**, filter by part to resume a session or review feedback.
-- **Timing** shows elapsed time, and a countdown for timed attempts. Time spent away from the page still counts.
+- **Timing** shows elapsed time, and a countdown for timed attempts. The countdown continues below zero. You can edit answers until you submit the paper. Time spent away from the page still counts.
 - **Listening** plays a short introduction once per part, then the recording. Only the question counts towards the two plays. **Play again** replays the question on its own.
 - **Review** explains each mistake and suggests what to practise next. You can revise a Writing answer from its report.
 

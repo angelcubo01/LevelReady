@@ -10,8 +10,19 @@ import {
 import { introSpeechEnd, cueStart, questionStart } from '../lib/listening'
 import { phasesFor } from '../lib/speaking-levels'
 import { readWave } from '../lib/wave'
+import { demoUnitsFor } from '../lib/demo/registry'
+import { demoNotesEs } from '../lib/demo/feedback-es'
 
 const papers: Paper[] = ['reading', 'writing', 'listening', 'speaking']
+
+test('all bundled objective questions have Spanish feedback with their original answer choices', () => {
+  for (const level of LEVEL_IDS) for (const unit of demoUnitsFor(level)) for (const question of unit.questions) {
+    const notes = demoNotesEs(level, unit.paper, question.number)
+    assert.ok(notes?.[0], `${level} ${unit.paper} ${question.number}`)
+    assert.notEqual(notes[0], question.key.explanation)
+    if (question.key.distractors) assert.ok(notes[1], `${level} ${unit.paper} ${question.number} distractors`)
+  }
+})
 
 test('each level has the official number of parts, questions and minutes', () => {
   const shape = (id: 'b1' | 'b2' | 'c1') => Object.fromEntries(papers.map(paper => {

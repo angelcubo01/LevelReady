@@ -1,0 +1,28 @@
+diff --git a/app/api/[...route]/route.ts b/app/api/[...route]/route.ts
+--- a/app/api/[...route]/route.ts
++++ b/app/api/[...route]/route.ts
+@@ -49,7 +49,15 @@
+ function enforceLocal(request: NextRequest) {
+   const host = request.headers.get('host') ?? ''
+-  if (!/^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i.test(host)) throw new AppError(403, 'Open LevelReady using its local address.')
++  const publicOrigin = process.env.B2_PUBLIC_ORIGIN
++  if (publicOrigin) {
++    if (publicOrigin !== 'https://' + host || !liveWorkspace()) {
++      throw new AppError(403, 'This host is not allowed.')
++    }
++  } else if (!/^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i.test(host)) {
++    throw new AppError(403, 'Open LevelReady using its local address.')
++  }
+   const origin = request.headers.get('origin')
+-  if (origin && origin !== request.nextUrl.protocol + '//' + host) throw new AppError(403, 'This request origin is not allowed.')
++  const expectedOrigin = publicOrigin || request.nextUrl.protocol + '//' + host
++  if (origin && origin !== expectedOrigin) throw new AppError(403, 'This request origin is not allowed.')
+   if (request.headers.get('sec-fetch-site') === 'cross-site') throw new AppError(403, 'This request origin is not allowed.')
+ }
+@@ -117,5 +125,5 @@
+   if (!request.headers.get('origin')) throw new AppError(403, 'This request origin is not allowed.')
+   const auth = workspaceAuth()
+-  const cookie = { httpOnly: true, secure: request.nextUrl.protocol === 'https:', sameSite: 'strict' as const, path: '/' }
++  const cookie = { httpOnly: true, secure: Boolean(process.env.B2_PUBLIC_ORIGIN) || request.nextUrl.protocol === 'https:', sameSite: 'strict' as const, path: '/' }
+   const token = request.cookies.get(sessionCookie)?.value ?? ''
+   if (action === 'sign-in') {

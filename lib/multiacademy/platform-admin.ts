@@ -1,9 +1,10 @@
-import { randomUUID } from 'node:crypto'
+import { randomBytes, randomUUID } from 'node:crypto'
 import { z } from 'zod'
 import { all, AppError, now, one, run, transaction } from '../db'
 import { closeWorkspaceVoice } from '../voice'
 import { hashPassword, type Identity } from './auth'
 import { openAIKeyPattern, sealCredential } from './secrets'
+import { sendAccessEmail } from './access-email'
 
 const id = z.string().min(1).max(100)
 const email = z.email().max(254).transform(value => value.toLowerCase())
@@ -17,8 +18,8 @@ const fields = {
 }
 const changeSchema = z.discriminatedUnion('action', [
   z.object({ action: z.literal('create'), ...fields, monthlyBudgetCents: cents, administrator: z.object({
-    firstName: text(80).min(1), lastName: text(80).min(1), email, password: z.string().min(8).max(256),
-  }).nullable() }),
+    firstName: text(80).min(1), lastName: text(80).min(1), email,
+  }).strict().nullable() }),
   z.object({ action: z.literal('edit'), academyId: id, ...fields }),
   z.object({ action: z.literal('status'), academyId: id, active: z.boolean() }),
   z.object({ action: z.literal('budget'), academyId: id, monthlyBudgetCents: cents }),
@@ -106,7 +107,8 @@ function assignCredential(academyId: string, credentialId: string | null) {
 
 async function createAcademy(user: Identity, input: Extract<z.infer<typeof changeSchema>, { action: 'create' }>) {
   const admin = input.administrator
-  const passwordHash = admin ? await hashPassword(admin.password) : null
+  const temporaryPassword = admin ? randomBytes(18).toString('base64url') : null
+  const passwordHash = temporaryPassword ? await hashPassword(temporaryPassword) : null
   const academyId = randomUUID()
   transaction(() => {
     requirePlatformAdministrator(user)
@@ -120,18 +122,19 @@ async function createAcademy(user: Identity, input: Extract<z.infer<typeof chang
       const userId = randomUUID()
       run(`INSERT INTO users (id,academy_id,email,first_name,last_name,role,password_hash,created_at)
         VALUES (?,?,?,?,?,'ACADEMY_ADMIN',?,?)`, userId, academyId, admin.email, admin.firstName, admin.lastName, passwordHash, now())
-      run('INSERT INTO user_preferences (user_id) VALUES (?)', userId)
+      run("INSERT INTO user_preferences (user_id,value) VALUES (?,json_object('language','es'))", userId)
       audit(user, academyId, 'academy_admin_create')
     }
   })
-  return academyId
+  const emailSent = admin && temporaryPassword ? await sendAccessEmail({ address: admin.email, name: admin.firstName, locale: 'es', kind: 'create' }, temporaryPassword) : undefined
+  return { academyId, emailSent }
 }
 
 export async function platformChange(user: Identity, payload: unknown, rawMonth?: string | null) {
   requirePlatformAdministrator(user)
   const month = rawMonth ? monthSchema.parse(rawMonth) : localMonth()
   const input = changeSchema.parse(payload)
-  if (input.action === 'create') return { academyId: await createAcademy(user, input), month }
+  if (input.action === 'create') return { ...await createAcademy(user, input), month }
   const academyId = input.academyId
   if (!one('SELECT 1 FROM academies WHERE id=?', academyId)) throw new AppError(404, 'Academy not found.')
   const credentialId = input.action === 'credential-save' ? randomUUID() : null

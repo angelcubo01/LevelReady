@@ -14,12 +14,13 @@ test('real platform manages academies, isolated practice, credentials and shared
   process.env.B2_DATA_DIR = directory
   process.env.B2_CREDENTIAL_MASTER_KEY = 'ab'.repeat(32)
   process.env.OPENAI_API_KEY = 'sk-fake-global-do-not-use'
-  const { database, paid, getUsage } = await import('../lib/db')
+  const { database, paid, getUsage, reserve, settle } = await import('../lib/db')
   const { GET, POST } = await import('../app/api/[...route]/route')
   const { apiKey } = await import('../lib/credentials')
   const { saveMedia } = await import('../lib/media')
   const db = database()
   const password = 'Local fixture password 2026'
+  const fixtureHash = await hashPassword(password)
   try {
     initializePlatform(db, 'admin@example.test', await hashPassword(password))
     const host = '127.0.0.1:3000'
@@ -43,14 +44,16 @@ test('real platform manages academies, isolated practice, credentials and shared
       const result = await request(['platform'], admin, {
         action: 'create', code, name: code + ' Academy', contactEmail: administrator, country: 'GB', phone: '', address: '', notes: '',
         monthlyBudgetCents: 500,
-        administrator: { firstName: 'First', lastName: 'Admin', email: administrator, password },
+        administrator: { firstName: 'First', lastName: 'Admin', email: administrator },
       })
       assert.equal(result.status, 200)
+      db.prepare('UPDATE users SET password_hash=? WHERE email=?').run(fixtureHash, administrator)
       return (await result.response.json()).academyId as string
     }
     async function createStudent(admin: string, email: string) {
-      const result = await request(['accounts'], admin, { action: 'create', firstName: 'First', lastName: 'Student', role: 'STUDENT', email, password })
+      const result = await request(['accounts'], admin, { action: 'create', firstName: 'First', lastName: 'Student', role: 'STUDENT', email })
       assert.equal(result.status, 200)
+      db.prepare('UPDATE users SET password_hash=? WHERE email=?').run(fixtureHash, email)
       return db.prepare('SELECT id FROM users WHERE email=?').get(email)?.id as string
     }
     async function finishFirstLogin(email: string) {
@@ -125,6 +128,28 @@ test('real platform manages academies, isolated practice, credentials and shared
     await withPractice(scope, () => paid('Fixture grading', 2, async () => ({ value: true, eur: 1.5 })))
     assert.equal(withPractice({ userId: peerId, academyId: aId }, getUsage).used, 1.5)
     assert.equal(withPractice(outsiderScope, getUsage).used, 0)
+    const cap = { action: 'ai-budget', userId: studentId, monthlyBudgetCents: 160 }
+    assert.equal((await request(['accounts'], bAdmin, cap)).status, 404)
+    assert.equal((await request(['accounts'], student, cap)).status, 403)
+    const limited = await request(['accounts'], aAdmin, cap)
+    assert.equal(limited.status, 200)
+    const cappedAccounts = (await limited.response.json()).accounts
+    assert.equal(cappedAccounts.find((item: { id: string }) => item.id === studentId).ai_budget_micros, 1_600_000)
+    assert.equal(cappedAccounts.find((item: { id: string }) => item.id === peerId).ai_budget_micros, null)
+    assert.throws(() => withPractice(scope, () => reserve('Student over cap', 0.11)), { code: 'account-budget' })
+    const firstHold = withPractice(scope, () => reserve('Student in flight', 0.06))
+    assert.throws(() => withPractice(scope, () => reserve('Student second request', 0.06)), { code: 'reserved' })
+    settle(firstHold, 0)
+    const anotherHold = withPractice({ userId: peerId, academyId: aId }, () => reserve('Peer request', 0.11))
+    settle(anotherHold, 0)
+    const tooMuch = await request(['runs'], student, { ...createRun, source: 'ai' })
+    assert.equal(tooMuch.status, 402)
+    assert.equal((await tooMuch.response.json()).code, 'account-budget')
+    assert.equal((await request(['accounts'], aAdmin, { ...cap, monthlyBudgetCents: 0 })).status, 200)
+    assert.equal((await (await request(['studio-status'], student)).response.json()).ai, false)
+    assert.equal((await (await request(['studio-status'], peer)).response.json()).ai, true)
+    assert.equal((await request(['accounts'], aAdmin, { ...cap, monthlyBudgetCents: null })).status, 200)
+    assert.equal((await (await request(['studio-status'], student)).response.json()).ai, true)
     const usage = await (await request(['platform'], root)).response.json()
     assert.equal(usage.academies.find((academy: {id: string}) => academy.id === aId).providerMicros, 1_500_000)
     const expense = { action: 'expense-add', academyId: aId, amountCents: 200, date: usage.month + '-01', description: 'Manual charge' }
@@ -147,6 +172,24 @@ test('real platform manages academies, isolated practice, credentials and shared
     assert.equal((await request(['accounts'], aAdmin, { action: 'delete', userId: leaverId })).status, 200)
     assert.equal(db.prepare('SELECT 1 FROM users WHERE id=?').get(leaverId), undefined)
     assert.equal((await request(['accounts'], aAdmin, { action: 'delete', userId: studentId })).status, 409, 'active users cannot be deleted')
+
+    const levelChange = { action: 'level', userId: studentId, level: 'b1' }
+    assert.equal((await request(['accounts'], bAdmin, levelChange)).status, 404)
+    assert.equal((await request(['accounts'], aAdmin, levelChange)).status, 200)
+    assert.equal((await (await request(['studio-status'], student)).response.json()).level, 'b1', 'the existing session reflects the new level')
+    const currentRuns = (await (await request(['runs'], student)).response.json())
+    assert.equal(currentRuns.length, 1)
+    assert.equal(currentRuns[0].level, 'b1')
+    assert.equal(currentRuns[0].source, 'demo')
+    assert.equal(currentRuns[0].units.length, 16)
+    assert.ok(currentRuns[0].units.every((unit: { state: string }) => unit.state === 'ready'))
+    assert.equal((await request(['runs', exam.id], student)).status, 404)
+    assert.equal((await request(['attempts', attemptId], student)).status, 404)
+    assert.equal((await request(['print', exam.id], student)).status, 404)
+    assert.equal((await request(['accounts'], aAdmin, levelChange)).status, 200)
+    assert.deepEqual((await (await request(['runs'], student)).response.json()).map((item: { id: string }) => item.id), [currentRuns[0].id])
+    assert.equal((await request(['accounts'], aAdmin, { ...levelChange, level: 'b2' })).status, 200)
+    assert.equal((await request(['attempts', attemptId], student)).status, 200, 'the previous exam remains available when returning to its level')
 
     const models = await (await request(['admin-models'], root)).response.json()
     const textModels = models.cards.filter((card: { jobs: string[] }) => card.jobs.includes('text')).map((card: { id: string }) => card.id)

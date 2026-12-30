@@ -16,7 +16,7 @@ export function initializePlatform(db: DatabaseSync, email: string, passwordHash
     const id = randomUUID()
     db.prepare(`INSERT INTO users (id,email,first_name,last_name,role,password_hash,created_at)
       VALUES (?,?,'Platform','Administrator','SUPER_ADMIN',?,?)`).run(id, email, passwordHash, now)
-    db.prepare('INSERT INTO user_preferences (user_id) VALUES (?)').run(id)
+    db.prepare("INSERT INTO user_preferences (user_id,value) VALUES (?,json_object('language','es'))").run(id)
     db.prepare("INSERT INTO audit_logs (id,actor_id,action,result,created_at) VALUES (?,?,'platform_initialized','completed',?)").run(randomUUID(), id, now)
     db.prepare('INSERT INTO live_workspace VALUES (1,?)').run(now)
   })

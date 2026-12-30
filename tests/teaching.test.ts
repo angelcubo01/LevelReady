@@ -16,6 +16,7 @@ test('groups let teachers see, send to and mark their students, and AI can be bl
   const { GET, POST, DELETE } = await import('../app/api/[...route]/route')
   const db = database()
   const password = 'Local fixture password 2026'
+  const fixtureHash = await hashPassword(password)
   try {
     initializePlatform(db, 'admin@example.test', await hashPassword(password))
     const host = '127.0.0.1:3000'
@@ -42,18 +43,20 @@ test('groups let teachers see, send to and mark their students, and AI can be bl
       return login(email, next)
     }
     const idOf = (email: string) => db.prepare('SELECT id FROM users WHERE email=?').get(email)?.id as string
-    async function create(admin: string, role: string, email: string) {
-      const res = await request(['accounts'], admin, { action: 'create', firstName: role, lastName: email.split('@')[0], role, email, password })
+    async function create(admin: string, role: string, email: string, level = 'b2') {
+      const res = await request(['accounts'], admin, { action: 'create', firstName: role, lastName: email.split('@')[0], role, email, level })
       assert.equal(res.status, 200, email)
+      db.prepare('UPDATE users SET password_hash=? WHERE email=?').run(fixtureHash, email)
       return idOf(email)
     }
 
     const root = await firstLogin('admin@example.test')
     const made = await request(['platform'], root, {
       action: 'create', code: 'TEACH', name: 'Teach Academy', contactEmail: 'owner@example.test', country: 'GB', phone: '', address: '', notes: '',
-      monthlyBudgetCents: 500, administrator: { firstName: 'Own', lastName: 'Er', email: 'owner@example.test', password },
+      monthlyBudgetCents: 500, administrator: { firstName: 'Own', lastName: 'Er', email: 'owner@example.test' },
     })
     assert.equal(made.status, 200)
+    db.prepare('UPDATE users SET password_hash=? WHERE email=?').run(fixtureHash, 'owner@example.test')
     const academyId = (await made.json()).academyId as string
     const admin = await firstLogin('owner@example.test')
     const teacherId = await create(admin, 'TEACHER', 'teacher@example.test')
@@ -64,6 +67,18 @@ test('groups let teachers see, send to and mark their students, and AI can be bl
     const stranger = await firstLogin('stranger@example.test')
     const student = await firstLogin('student@example.test')
     const other = await firstLogin('other@example.test')
+
+    const language = ['workspace-session', 'language']
+    for (const staff of [root, admin, teacher]) {
+      assert.equal((await request(language, staff, { language: 'en' })).status, 200)
+      assert.equal((await request(language, staff, { language: 'es', userId: otherId })).status, 400)
+    }
+    assert.equal((await request(language, student, { language: 'es', userId: otherId })).status, 400)
+    assert.equal((await request(language, student, { language: 'ca' })).status, 400)
+    assert.equal((await request(language, student, { language: 'es' })).status, 200)
+    assert.equal(db.prepare("SELECT json_extract(value,'$.language') AS language FROM user_preferences WHERE user_id=?").get(studentId)?.language, 'es')
+    assert.equal(db.prepare("SELECT json_extract(value,'$.language') AS language FROM user_preferences WHERE user_id=?").get(otherId)?.language, 'es')
+    assert.equal((await request(language, student, { language: 'en' })).status, 200)
 
     // Only administrators manage groups.
     assert.equal((await request(['groups'], teacher)).status, 403)
@@ -78,6 +93,7 @@ test('groups let teachers see, send to and mark their students, and AI can be bl
     // A teacher sees only students who share an active group with them.
     const overview = await (await request(['teaching'], teacher)).json()
     assert.deepEqual(overview.students.map((item: { id: string }) => item.id), [studentId])
+    assert.deepEqual(overview.students[0].groupIds, [groupId])
     assert.equal((await request(['teaching'], student)).status, 403)
     assert.equal((await request(['teaching', otherId, 'runs'], teacher)).status, 404)
     assert.equal((await request(['teaching', studentId, 'runs'], stranger)).status, 404)
@@ -108,12 +124,33 @@ test('groups let teachers see, send to and mark their students, and AI can be bl
     const exam = await request(['runs'], teacher, { scope: { mode: 'exam' }, source: 'demo' })
     const examId = (await exam.json()).id as string
     assert.equal((await request(['teaching', 'send'], teacher, { runId: examId, studentIds: [otherId], title: 'Nope' })).status, 404)
-    const sent = await request(['teaching', 'send'], teacher, { runId: examId, studentIds: [studentId], title: 'Week 1 test', marking: 'teacher' })
+    const anotherGroup = await request(['groups'], admin, { action: 'create', name: 'Another class', teacherIds: [teacherId], studentIds: [otherId] })
+    assert.equal(anotherGroup.status, 200)
+    const anotherGroupId = (await anotherGroup.json()).groups.find((group: { name: string }) => group.name === 'Another class').id
+    assert.equal((await request(['teaching', 'send'], teacher, { runId: examId, groupId, studentIds: [studentId, otherId], title: 'Wrong group' })).status, 404)
+    assert.equal((await request(['runs'], student).then(res => res.json())).length, 1, 'a rejected selection never sends a partial assignment')
+    assert.equal((await request(['groups'], admin, { action: 'add', groupId, userId: otherId })).status, 200)
+    const examAsset = await withPractice({ userId: teacherId, academyId }, () => saveMedia(Buffer.from('exam recording'), 'audio/wav', 1, []))
+    const listeningUnit = db.prepare("SELECT content FROM units WHERE run_id=? AND paper='listening' AND part=1").get(examId)
+    const listeningContent = JSON.parse(String(listeningUnit?.content))
+    listeningContent.clips[0].media = examAsset
+    db.prepare("UPDATE units SET content=? WHERE run_id=? AND paper='listening' AND part=1").run(JSON.stringify(listeningContent), examId)
+    const sent = await request(['teaching', 'send'], teacher, { runId: examId, groupId, studentIds: [studentId], title: 'Week 1 test', marking: 'teacher' })
     assert.equal(sent.status, 200)
+    assert.deepEqual(await sent.json(), { sent: 1 })
+    assert.deepEqual(await request(['runs'], other).then(res => res.json()), [], 'an unselected classmate receives no copy')
+    assert.deepEqual(await request(['notifications'], other).then(res => res.json()), [], 'an unselected classmate receives no notification')
+    assert.equal((await request(['groups'], admin, { action: 'remove', groupId, userId: otherId })).status, 200)
+    assert.equal((await request(['groups'], admin, { action: 'delete', groupId: anotherGroupId })).status, 200)
     const studentRuns = await (await request(['runs'], student)).json()
     const received = studentRuns.find((item: { sent?: { title: string } }) => item.sent?.title === 'Week 1 test')
     assert.ok(received, 'student receives the exam')
     assert.equal(received.sent.teacher, 'TEACHER teacher')
+    const receivedUnit = db.prepare("SELECT content FROM units WHERE run_id=? AND paper='listening' AND part=1").get(received.id)
+    const copiedAsset = JSON.parse(String(receivedUnit?.content)).clips[0].media.url as string
+    assert.notEqual(copiedAsset, examAsset.url)
+    assert.equal((await request(['assets', copiedAsset.split('/').at(-1)!], student)).status, 200)
+    assert.equal((await request(['assets', copiedAsset.split('/').at(-1)!], other)).status, 404)
     assert.equal((await request(['runs', received.id], other)).status, 404)
     const alert = await (await request(['notifications'], student)).json()
     assert.ok(alert.some((item: { message: string }) => item.message.includes('Week 1 test')))
@@ -186,21 +223,48 @@ test('groups let teachers see, send to and mark their students, and AI can be bl
     const studentTries = await request(['runs'], other, { scope: { mode: 'exercise', paper: 'reading', part: 1 }, source: 'demo', level: 'c1' }).then(res => res.json())
     assert.equal(levelOf(studentTries.id), 'b2', 'a student cannot choose another level')
     assert.equal((await request(['runs'], returning, { scope: { mode: 'exercise', paper: 'reading', part: 1 }, source: 'demo', level: 'a1' })).status, 400, 'unknown levels are refused')
+    for (const [level, readingParts, minutes] of [['b1', 6, 45], ['b2', 7, 75], ['c1', 8, 90]] as const) {
+      const created = await request(['runs'], returning, { scope: { mode: 'exam' }, source: 'demo', level })
+      assert.equal(created.status, 201)
+      const exam = await created.json()
+      assert.equal(exam.level, level)
+      assert.equal(exam.units.filter((unit: { paper: string }) => unit.paper === 'reading').length, readingParts)
+      assert.ok(exam.units.every((unit: { state: string }) => unit.state === 'ready'))
+      if (level === 'c1') {
+        const title = 'Complete C1 exam'
+        assert.equal((await request(['teaching', 'send'], returning, { runId: exam.id, groupId, studentIds: [studentId], title })).status, 409)
+        assert.equal((await request(['accounts'], admin, { action: 'level', userId: studentId, level })).status, 200)
+        assert.equal((await request(['teaching', 'send'], returning, { runId: exam.id, groupId, studentIds: [studentId], title })).status, 200)
+        const visible = await request(['runs'], student).then(res => res.json())
+        assert.ok(visible.every((item: { level: string }) => item.level === 'c1'))
+        const copy = visible.find((item: { sent?: { title: string } }) => item.sent?.title === title)
+        assert.equal(copy.level, 'c1')
+        assert.equal(copy.units.length, exam.units.length)
+        const started = await request(['runs', copy.id, 'start'], student, { paper: 'reading', timed: true })
+        assert.equal(started.status, 200)
+        const attempt = await started.json()
+        assert.equal(attempt.units.at(-1).part, readingParts)
+        assert.equal(attempt.endsAt - attempt.startedAt, minutes * 60_000)
+        const alerts = await request(['notifications'], student).then(res => res.json())
+        assert.equal(alerts.length, 1, 'only notifications from the current level are shown')
+        assert.ok(alerts[0].message.includes(title))
+        assert.equal((await request(['accounts'], admin, { action: 'level', userId: studentId, level: 'b2' })).status, 200)
+        assert.equal((await request(['runs', copy.id], student)).status, 404)
+        assert.equal((await request(['teaching', studentId, 'run', copy.id], returning)).status, 200, 'teachers retain the previous work in the student library')
+      }
+    }
+    const readingPart8 = { scope: { mode: 'exercise', paper: 'reading', part: 8 }, source: 'demo' }
+    assert.equal((await request(['runs'], returning, { ...readingPart8, level: 'c1' })).status, 201)
+    assert.equal((await request(['runs'], returning, { ...readingPart8, level: 'b1' })).status, 400)
 
     // Exams made by one teacher can be sent by a colleague in the same academy, with no new generation.
     const shared = await request(['runs'], returning, { scope: { mode: 'exercise', paper: 'reading', part: 1 }, source: 'demo', level: 'c1' }).then(res => res.json())
-    const academyLibrary = await request(['teaching', 'library'], stranger).then(res => res.json())
-    const entry = academyLibrary.find((item: { id: string }) => item.id === shared.id)
-    assert.ok(entry, 'a colleague sees the exam in the shared library')
-    assert.equal(entry.level, 'c1')
-    assert.equal(entry.mine, false)
-    assert.equal(entry.author, 'TEACHER teacher')
-    assert.equal((await request(['teaching', 'library'], returning).then(res => res.json())).find((item: { id: string }) => item.id === shared.id).mine, true)
+    assert.deepEqual(await request(['teaching', 'library'], stranger).then(res => res.json()), [], 'demo material is not added to the shared library')
     assert.equal((await request(['teaching', 'library'], student)).status, 403, 'students have no access to the library')
     const unitsBefore = db.prepare('SELECT COUNT(*) AS n FROM units').get()?.n as number
     const usageBefore = db.prepare('SELECT COUNT(*) AS n FROM usage').get()?.n as number
     assert.equal((await request(['teaching', 'send'], stranger, { runId: shared.id, studentIds: [studentId], title: 'Borrowed' })).status, 404, 'a teacher can only send to their own students')
-    const strangerStudentId = await create(admin, 'STUDENT', 'strangers-student@example.test')
+    const strangerStudentId = await create(admin, 'STUDENT', 'strangers-student@example.test', 'c1')
     db.prepare('INSERT INTO group_members (academy_id,group_id,user_id) SELECT ?,?,? WHERE NOT EXISTS (SELECT 1 FROM group_members WHERE group_id=? AND user_id=?)').run(academyId, groupId, strangerId, groupId, strangerId)
     const ownGroup = await request(['groups'], admin, { action: 'create', name: 'Stranger class', level: 'C1', teacherIds: [strangerId], studentIds: [strangerStudentId] })
     assert.equal(ownGroup.status, 200)

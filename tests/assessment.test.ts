@@ -6,12 +6,14 @@ import { join } from 'node:path'
 import { setTimeout as wait } from 'node:timers/promises'
 import { SPEAKING_CRITERIA, WRITING_CRITERIA, taskKey, unitsFor } from '../lib/exam'
 import { topicsFor } from '../lib/topics'
+import { feedbackInLanguage } from '../lib/feedback-language'
 
 process.env.B2_DATA_DIR = mkdtempSync(join(tmpdir(), 'b2-marking-'))
 process.env.OPENAI_API_KEY = 'sk-test'
-const { createRun, getAttempt, resetExamAttempt, retryGrade, startAttempt, submitAttempt } = await import('../lib/runs')
+const { createRun, getAttempt, resetExamAttempt, retryGrade, startAttempt, submitAttempt, translateSavedFeedback } = await import('../lib/runs')
 const { insertTurn, saveMedia } = await import('../lib/media')
 const { run } = await import('../lib/db')
+const { writingAssessment, speakingAssessment } = await import('../lib/ai')
 
 async function finished(id: string) {
   for (let i = 0; i < 200; i++) {
@@ -26,6 +28,7 @@ function provider(t: TestContext) {
   const requests: { name: string; input: string; clips: string[]; required: string[] }[] = []
   let transcriptions = 0
   let rejectNext = false
+  const translations: unknown[] = []
   t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
     if (String(url).endsWith('/transcriptions')) {
       transcriptions++
@@ -34,6 +37,16 @@ function provider(t: TestContext) {
     const body = JSON.parse(String(init.body))
     const { name, schema } = body.text.format
     const content = typeof body.input === 'string' ? [] : body.input[0].content
+    if (name === 'feedback_es_report') {
+      // The Spanish copy is a separate, cheap text request made after the grader answered in English.
+      translations.push(JSON.parse(body.input))
+      const source = JSON.parse(body.input) as { criteria: { name: string }[]; partNotes: unknown[] }
+      return Response.json({ object: 'response', output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: JSON.stringify({
+        summary: 'Corrección personalizada', priority: 'Mejora la precisión', strengths: [], exercise: 'Practica con un ejemplo',
+        criteria: source.criteria.map(item => ({ name: item.name, evidence: 'La evidencia dice «I like sport.»', advice: 'Desarrolla la idea.' })),
+        partNotes: source.partNotes.length ? [{ part: 2, evidence: 'Explicaste tu preferencia.', strength: 'Diste motivos.', priority: 'Precisión', exercise: 'Compara las fotos.' }] : [],
+      }) }] }], usage: { input_tokens: 300, output_tokens: 300 } })
+    }
     requests.push({ name, input: content.at(-1)?.text ?? body.input, required: schema.properties.criteria.required,
       clips: content.slice(0, -1).map((part: { audio_url: string }) => part.audio_url) })
     if (rejectNext) {
@@ -50,8 +63,55 @@ function provider(t: TestContext) {
       { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: JSON.stringify(report) }] },
     ], usage: { input_tokens: 300, output_tokens: 300 } })
   })
-  return { requests, transcriptions: () => transcriptions, rejectOnce: () => { rejectNext = true } }
+  return { requests, translations, transcriptions: () => transcriptions, rejectOnce: () => { rejectNext = true } }
 }
+
+test('AI feedback can include Spanish without changing the English examples or assessment criteria', async t => {
+  const ai = provider(t)
+  const task = { id: 'essay', genre: 'Essay', title: 'Topic', prompt: 'What makes a good holiday?', points: [] }
+  const written = await writingAssessment(task, 'I like sport.', 'Write an essay in English.', 'b2', true)
+  const part = { part: 1, title: 'Essay', points: 14, max: 20, ...written }
+  const translated = feedbackInLanguage(part, 'es')
+  assert.equal(translated.summary, 'Corrección personalizada')
+  assert.equal(translated.criteria?.[0].evidence, 'La evidencia dice «I like sport.»')
+  assert.equal(translated.criteria?.[0].score, part.criteria[0].score)
+  assert.equal(translated.revision, 'Rewrite')
+  assert.equal(feedbackInLanguage(part, 'en').summary, 'Personal feedback')
+  assert.equal(JSON.parse(ai.requests[0].input).task.prompt, task.prompt)
+
+  const spoken = await speakingAssessment([], [{ id: 'answer', part: 2, at: 0, text: 'I like sport.', role: 'candidate' }], new Map(), 'b2', true)
+  assert.equal(spoken.spanishPartNotes?.[0].evidence, 'Explicaste tu preferencia.')
+  assert.equal(spoken.criteria.find(item => item.name === 'Pronunciation')?.score, null)
+})
+
+test('translating previously saved AI comments keeps the original scores and questions', async t => {
+  const exam = createRun({ mode: 'exercise', paper: 'reading', part: 1 }, 'demo')
+  run("UPDATE runs SET source='ai' WHERE id=?", exam.id)
+  const { id } = startAttempt(exam.id, 'reading', false)
+  submitAttempt(id)
+  const original = await finished(id)
+  let requests = 0
+  t.mock.method(globalThis, 'fetch', async (_url: string, init: RequestInit) => {
+    requests++
+    const body = JSON.parse(String(init.body))
+    assert.equal(body.text.format.name, 'feedback_es')
+    const { phrases } = JSON.parse(body.input) as { phrases: string[] }
+    assert.ok(phrases.includes(original.report!.parts[0].outcomes![0].explanation))
+    assert.ok(!phrases.includes(original.units[0].questions[0].prompt))
+    return Response.json({ object: 'response', output: [{ type: 'message', role: 'assistant', content: [{
+      type: 'output_text', text: JSON.stringify({ translations: phrases.map((_, index) => 'Comentario en español ' + index) }),
+    }] }], usage: { input_tokens: 300, output_tokens: 300 } })
+  })
+  const translated = await translateSavedFeedback(id)
+  assert.deepEqual(translated.units, original.units)
+  assert.deepEqual(translated.report?.skills, original.report?.skills)
+  const correction = feedbackInLanguage(translated.report!.parts[0], 'es').outcomes![0]
+  assert.deepEqual(correction.correct, original.report!.parts[0].outcomes![0].correct)
+  assert.match(correction.explanation, /^Comentario en español/)
+  assert.equal(translated.report!.parts[0].outcomes![0].explanation, original.report!.parts[0].outcomes![0].explanation)
+  await translateSavedFeedback(id)
+  assert.equal(requests, 1, 'saved translations do not incur a second request')
+})
 
 test('a saved demo can be marked on the actual selected answer, bypassing cached sample feedback', async t => {
   const ai = provider(t)

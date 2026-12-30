@@ -1,5 +1,8 @@
 import { randomUUID } from 'node:crypto'
 import { all, now, one, run } from '../db'
+import type { Level } from '../levels'
+import type { StudentLocale } from '../student-locale'
+import { studentText } from '../student-text'
 
 /** Active teachers who share an active group with the student. */
 export function teachersOf(studentId: string) {
@@ -21,14 +24,33 @@ export function notify(userIds: string[], message: string, link?: string) {
   }
 }
 
-export function notifications(userId: string) {
-  return all<{ id: string; message: string; created_at: string; link: string | null }>(
-    'SELECT id,message,created_at,link FROM notifications WHERE user_id=? AND read_at IS NULL ORDER BY created_at DESC LIMIT 30', userId,
-  ).map(row => ({ id: row.id, message: row.message, createdAt: row.created_at, link: row.link }))
+const notificationsAtLevel = `AND (link IS NULL OR (link NOT LIKE '?view=run&id=%' AND link NOT LIKE '?view=attempt&id=%') OR EXISTS (
+  SELECT 1 FROM runs r JOIN run_ownership o ON o.run_id=r.id AND o.user_id=notifications.user_id WHERE r.level=? AND r.id=CASE
+    WHEN link LIKE '?view=run&id=%' THEN substr(link,length('?view=run&id=')+1)
+    ELSE (SELECT run_id FROM attempts WHERE id=substr(link,length('?view=attempt&id=')+1)) END
+))`
+
+function notificationText(message: string, locale: StudentLocale) {
+  if (locale === 'en') return message
+  const assignment = message.match(/^(.+) sent you "([\s\S]*)"\.$/)
+  if (assignment) return studentText(locale, '{teacher} sent you "{title}".', { teacher: assignment[1], title: assignment[2] })
+  const feedback = message.match(/^(.+) marked your (writing|speaking)\.$/)
+  if (feedback) return studentText(locale, '{teacher} marked your {paper}.', {
+    teacher: studentText(locale, feedback[1]), paper: studentText(locale, feedback[2] === 'writing' ? 'Writing' : 'Speaking').toLowerCase(),
+  })
+  return message
 }
 
-export function markRead(userId: string, id?: string) {
-  run('UPDATE notifications SET read_at=? WHERE user_id=? AND read_at IS NULL AND (? IS NULL OR id=?)', now(), userId, id ?? null, id ?? null)
+export function notifications(userId: string, level?: Level, locale: StudentLocale = 'en') {
+  return all<{ id: string; message: string; created_at: string; link: string | null }>(
+    `SELECT id,message,created_at,link FROM notifications WHERE user_id=? AND read_at IS NULL ${level ? notificationsAtLevel : ''} ORDER BY created_at DESC LIMIT 30`,
+    userId, ...(level ? [level] : []),
+  ).map(row => ({ id: row.id, message: notificationText(row.message, locale), createdAt: row.created_at, link: row.link }))
+}
+
+export function markRead(userId: string, id?: string, level?: Level) {
+  run(`UPDATE notifications SET read_at=? WHERE user_id=? AND read_at IS NULL AND (? IS NULL OR id=?) ${level ? notificationsAtLevel : ''}`,
+    now(), userId, id ?? null, id ?? null, ...(level ? [level] : []))
 }
 
 /** Installations that never enabled accounts have none of the teaching tables. */

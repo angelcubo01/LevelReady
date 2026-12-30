@@ -288,6 +288,58 @@ const migrations = [
       ALTER TABLE users ADD COLUMN parts_only INTEGER NOT NULL DEFAULT 0 CHECK(parts_only IN (0,1));
     `,
   },
+  {
+    version: 10,
+    sql: `
+      -- The shared library: a permanent copy of every finished AI exam or exercise, from every academy.
+      -- It records what the material is, never who made it, and does not depend on the original
+      -- exam or its author still existing.
+      CREATE TABLE library_exams (
+        id TEXT PRIMARY KEY, number INTEGER NOT NULL UNIQUE, level TEXT NOT NULL CHECK(level IN ('b1','b2','c1')),
+        scope TEXT NOT NULL, origin_run_id TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL
+      );
+      CREATE TABLE library_units (
+        library_id TEXT NOT NULL REFERENCES library_exams(id) ON DELETE CASCADE,
+        paper TEXT NOT NULL, part INTEGER NOT NULL, content TEXT NOT NULL,
+        PRIMARY KEY(library_id, paper, part)
+      );
+      CREATE INDEX library_units_part ON library_units(paper, part);
+      -- Recordings and images of library material. Their files belong to nobody, so deleting a person keeps them.
+      CREATE TABLE library_assets (id TEXT PRIMARY KEY, mime TEXT NOT NULL, duration REAL NOT NULL, segments TEXT NOT NULL);
+      -- Finished exams that cannot be copied (a file is missing), so they are not tried again.
+      CREATE TABLE library_skipped (run_id TEXT PRIMARY KEY);
+      -- Students see library material only when a teacher opens it to a group or to chosen students.
+      CREATE TABLE library_access (
+        id TEXT PRIMARY KEY, library_id TEXT NOT NULL REFERENCES library_exams(id),
+        academy_id TEXT NOT NULL REFERENCES academies(id),
+        teacher_id TEXT REFERENCES users(id) ON DELETE SET NULL, teacher_name TEXT NOT NULL,
+        group_id TEXT REFERENCES academy_groups(id) ON DELETE SET NULL,
+        -- 'group': every student of the group at the material's level, including students who join later.
+        -- 'students': only the students listed in library_access_students.
+        audience TEXT NOT NULL CHECK(audience IN ('group','students')),
+        scope TEXT NOT NULL, title TEXT NOT NULL, due_at TEXT,
+        policy TEXT NOT NULL CHECK(policy IN ('auto','teacher')),
+        opened_at TEXT NOT NULL, closed_at TEXT
+      );
+      CREATE INDEX library_access_teacher ON library_access(teacher_id, opened_at);
+      CREATE INDEX library_access_academy ON library_access(academy_id, closed_at);
+      CREATE TABLE library_access_students (
+        access_id TEXT NOT NULL REFERENCES library_access(id) ON DELETE CASCADE,
+        student_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        PRIMARY KEY(access_id, student_id)
+      );
+      CREATE INDEX library_access_student ON library_access_students(student_id);
+      -- Exams taken from the library. They are copies, so they never enter the library again.
+      CREATE TABLE library_copies (
+        run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
+        library_id TEXT NOT NULL REFERENCES library_exams(id),
+        access_id TEXT REFERENCES library_access(id), user_id TEXT NOT NULL,
+        UNIQUE(access_id, user_id)
+      );
+      -- A teacher can stop the students of a group from creating new AI material.
+      ALTER TABLE academy_groups ADD COLUMN student_generation INTEGER NOT NULL DEFAULT 1 CHECK(student_generation IN (0,1));
+    `,
+  },
 ] as const
 
 export function migrateMultiacademy(db: DatabaseSync, backfill?: () => void) {

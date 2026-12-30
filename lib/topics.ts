@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import { unitsFor, type Paper } from './exam'
+import { DEFAULT_LEVEL, requirePart, type Level } from './levels'
 
 // Each subject is broad enough for a discussion, a text or a pair of photos.
 const subjects = [
@@ -17,24 +18,15 @@ const subjects = [
   'sailing', 'museum collections', 'using maps', 'children’s playgrounds', 'job interviews',
 ]
 
-function topicCount(paper: Paper, part: number) {
-  if (paper === 'listening' && part === 1) return 8
-  if (paper === 'reading' && part === 4) return 6
-  if (paper === 'writing' && part === 2) return 3
-  if (paper === 'speaking' && part === 1) return 4
-  if (paper === 'speaking' && part === 2) return 2
-  return 1
-}
-
 // The run ID fixes the shuffle before any parallel job starts. Retries and
 // restarts pick the same slice without needing another provider request.
-export function topicsFor(runId: string, paper: Paper, part: number) {
+export function topicsFor(runId: string, paper: Paper, part: number, level: Level = DEFAULT_LEVEL) {
   const shuffled = subjects.map(subject => ({
     subject, order: createHash('sha256').update(runId + ':' + subject).digest('hex'),
   })).sort((a, b) => a.order < b.order ? -1 : a.order > b.order ? 1 : 0)
   let start = 0
-  for (const unit of unitsFor({ mode: 'exam' })) {
-    const count = topicCount(unit.paper, unit.part)
+  for (const unit of unitsFor({ mode: 'exam' }, level)) {
+    const count = requirePart(level, unit.paper, unit.part).topics
     if (unit.paper === paper && unit.part === part) {
       if (start + count > shuffled.length) throw new Error('Insufficient subjects for this exam')
       return shuffled.slice(start, start + count).map(item => item.subject)

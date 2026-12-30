@@ -209,13 +209,9 @@ function insertItem(item: Item, phases: Record<string, number>) {
   for (const unit of item.units) run('INSERT INTO units VALUES (?,?,?,?,?,?)',
     item.id, unit.paper, unit.part, unit.state, unit.content, unit.error)
   for (const a of item.attempts) {
-    // An expired imported timer must not trigger paid grading in the background.
-    const expired = a.state === 'active' && a.ends_at !== null && a.ends_at <= Date.now()
-    const state = expired || a.state === 'grading' ? 'submitted' : a.state
+    const state = a.state === 'grading' ? 'submitted' : a.state
     run('INSERT INTO attempts (id,run_id,paper,state,started_at,ends_at,listening_at,answers,marked,report,error,submitted_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
-      a.id, item.id, a.paper, state, a.started_at, a.ends_at, a.listening_at, a.answers, a.marked, a.report,
-      expired ? 'Time expired during transfer. Select Retry marking to review your saved answers.' : a.error,
-      expired ? new Date(a.ends_at!).toISOString() : a.submitted_at)
+      a.id, item.id, a.paper, state, a.started_at, a.ends_at, a.listening_at, a.answers, a.marked, a.report, a.error, a.submitted_at)
     if (a.phase !== undefined) phases[a.id] = a.phase
     for (const p of a.plays) run('INSERT INTO listening_plays VALUES (?,?,?,?)', a.id, p.part, p.clip, p.plays)
     for (const t of a.turns) run('INSERT INTO turns (id,attempt_id,part,role,at,text,media_id,duration) VALUES (?,?,?,?,?,?,?,?)',

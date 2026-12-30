@@ -2,6 +2,7 @@ import type { Feedback, Outcome, PublicUnit, Question, Score, Unit } from './exa
 import { taskKey } from './exam'
 import { DEFAULT_LEVEL, levelScale, partCount, partSpec, skillParts, skillsOf } from './levels'
 import type { CueMedia } from './listening'
+import { objectiveCoaching } from './feedback-language'
 
 const cleaned = (value: string) => value.normalize('NFKC').toLowerCase().replace(/[’‘]/g, "'").replace(/\s+/g, ' ').trim()
   .replace(/[.,!?;:]+$/g, '').trim()
@@ -61,22 +62,16 @@ export function gradeObjective(unit: Unit, answers: Record<string, string>): Fee
       earned, max: maximum(unit), evidence: item.key.evidence,
       explanation: item.key.explanation,
       distractors: item.key.distractors, skill: item.key.skill, drill: item.key.drill,
+      spanish: item.key.spanish,
       clip: media && { ...media, url: media.url + (segment !== undefined ? '#t=' + segment : '') }, cue: item.key.cue,
     }
   })
   const max = outcomes.reduce((sum, item) => sum + item.max, 0)
   const points = outcomes.reduce((sum, item) => sum + item.earned, 0)
-  const weak = outcomes.filter(item => item.earned < item.max)
-  const good = outcomes.filter(item => item.earned === item.max)
-  const priority = [...new Set(weak.map(item => item.skill))].sort((a, b) => weak.filter(item => item.skill === b).length - weak.filter(item => item.skill === a).length)[0]
-  const target = weak.find(item => item.skill === priority) ?? outcomes[0]
   return {
     part: unit.part, title: unit.title, points, max, outcomes,
     transcript: unit.paper === 'listening' ? unit.clips : undefined,
-    summary: points === max ? 'You earned full marks for this part.' : 'You scored ' + points + ' of ' + max + ' marks in this part.',
-    strengths: [...new Set(good.map(item => item.skill))].slice(0, 3).map(skill => 'You showed skill in ' + skill.toLowerCase() + '.'),
-    priority: priority ? 'Practise ' + priority.toLowerCase() + '. Start by reviewing question ' + target.number + '.' : 'Explain the evidence before checking the options to reinforce your strategy.',
-    exercise: target?.drill ?? 'Try a similar task and explain which clue supports your answer.',
+    ...objectiveCoaching(outcomes, points, max),
   }
 }
 

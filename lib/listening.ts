@@ -1,4 +1,5 @@
 import type { Media, PublicUnit } from './exam'
+import { DEFAULT_LEVEL, introPath, type Level } from './levels'
 
 export type CueMedia = Media & { segments?: number[] }
 export const playKey = (part: number, clip: string) => part + ':' + clip
@@ -30,9 +31,9 @@ async function loadWav(url: string, signal: AbortSignal) {
 
 // Splice samples before playback. No second decoder, play gesture or network
 // request is needed between the end of the cue and the first spoken word.
-export async function openingTrack(part: number, src: string | null, signal: AbortSignal) {
+export async function openingTrack(part: number, src: string | null, signal: AbortSignal, level: Level = DEFAULT_LEVEL) {
   const [{ header, pcm }, recording] = await Promise.all([
-    loadWav('/intro-' + part + '.wav', signal),
+    loadWav(introPath(level, part), signal),
     src ? loadWav(src, signal) : null,
   ])
   if (pcm.size !== Math.round(questionStart * bytesPerSecond)) throw new Error('The introduction is incomplete.')

@@ -13,6 +13,7 @@ const technical = /\b(api|openai|open ai|key|keys|token|tokens|model|models|prov
 const commercial = {
   unavailable: 'AI features are not available right now. Your practice is saved, and you can still use the demo material.',
   budget: 'This would go over the monthly limit for your academy. Try a shorter exercise, or ask your administrator to raise the limit.',
+  accountBudget: 'This would go over your personal monthly AI limit. Try a shorter exercise or ask your academy administrator to raise the limit.',
   busy: 'We are handling a lot of requests right now. Please try again in a minute.',
   temporary: 'The service is busy. Please try again shortly.',
   tryLater: 'Something went wrong on our side. Your progress is saved. Please try again shortly.',
@@ -32,6 +33,7 @@ export function customerMessage(message: string, status: number, code: string, a
   if (audience === 'platform' || audience === 'local') return message
   if (code === 'credential' || code === 'provider' || code === 'quota') return commercial.unavailable
   if (code === 'budget' || code === 'reserved') return commercial.budget
+  if (code === 'account-budget') return commercial.accountBudget
   if (code === 'rate' || status === 429) return commercial.busy
   if (code === 'blocked') return commercial.blocked
   if (code === 'voice') return commercial.voice

@@ -6,10 +6,11 @@ import WebSocket from 'ws'
 import { aiUsable, hasKey, realtimeCost, recordedReply, synthesize, transcribe } from './ai'
 import { all, AppError, one, providerFailure, reserve, run, settle, settleUncertain } from './db'
 import type { Media, Turn } from './exam'
-import { demoVoice, dropMedia, insertTurn, readTurns, saveMedia } from './media'
+import { dropMedia, insertTurn, readTurns, saveMedia } from './media'
+import { demoExchangesFor, demoVoiceFor } from './demo/registry'
 import { activeAttempt, getAttemptRow, getRunRow, readyUnits } from './runs'
-import { demoReply, phaseMediaIndex, speakingPhases, type Phase } from './speaking'
-import { DEFAULT_LEVEL, isLevel, type Level } from './levels'
+import { demoReply, type Phase } from './speaking'
+import { phasesFor, promptMediaIndex } from './speaking-levels'
 import { practiceContext, withPractice, type PracticeContext } from './multiacademy/practice-context'
 
 const PCM_TYPES = new Set(['audio/webm', 'audio/ogg', 'audio/mp4', 'audio/wav'])
@@ -22,18 +23,19 @@ const live = () => life.b2Realtime ??= new Map()
 
 function loadPhase(id: string, phaseId: string) {
   const attempt = activeAttempt(id, true)
+  const origin = getRunRow(attempt.run_id)
   const units = readyUnits(attempt.run_id, 'speaking').filter(u => !attempt.restart_part || u.part === attempt.restart_part)
-  const phase = speakingPhases(units).find(item => item.id === phaseId)
+  const phase = phasesFor(origin.level, units).find(item => item.id === phaseId)
   const task = units.find(unit => unit.part === phase?.part)?.speaking
   if (!phase || !task) throw new AppError(404, 'This turn does not belong to this attempt.')
   // Without AI the exchange is scripted, and the recording goes to a teacher instead of being transcribed.
-  const source = getRunRow(attempt.run_id).source === 'ai' && aiUsable() ? 'ai' as const : 'demo' as const
-  return { attempt, phase, task, source }
+  const source = origin.source === 'ai' && aiUsable() ? 'ai' as const : 'demo' as const
+  return { attempt, phase, task, source, level: origin.level }
 }
 
 export async function voicePrompt(id: string, phaseId: string) {
-  const { phase, task, source } = loadPhase(id, phaseId)
-  const preset = demoVoice['speaking-' + phase.part + '-' + phaseMediaIndex(task, phase)]
+  const { phase, task, source, level } = loadPhase(id, phaseId)
+  const preset = demoVoiceFor(level)['speaking-' + phase.part + '-' + promptMediaIndex(task, phase)]
   if (source === 'demo') {
     insertTurn(id, { id: id + ':examiner:' + phase.id, part: phase.part, role: 'examiner', text: phase.prompt, at: Date.now() })
     return { text: phase.prompt, media: preset }
@@ -86,21 +88,20 @@ export async function voiceReply(id: string, phaseId: string, requestId: string)
 }
 
 async function createVoiceReply(id: string, phaseId: string, requestId: string) {
-  const { phase, task, source } = loadPhase(id, phaseId)
+  const { phase, task, source, level } = loadPhase(id, phaseId)
   if (phase.kind !== 'dialogue' && phase.kind !== 'partner') throw new AppError(400, 'Your partner does not speak at this stage.')
   const existing = readTurns(id).find(turn => turn.id === requestId)
   if (existing) return existing
   const history = readTurns(id)
   if (source === 'demo') {
-    const reply = demoReply(phase, history.filter(turn => turn.role === 'partner').map(turn => turn.text))
+    const reply = demoReply(phase, history.filter(turn => turn.role === 'partner').map(turn => turn.text), demoExchangesFor(level))
     const turn = { id: requestId, part: phase.part, role: 'partner' as const, at: Date.now(), text: reply.text }
     insertTurn(id, turn)
-    return { ...turn, media: demoVoice[reply.key] }
+    return { ...turn, media: demoVoiceFor(level)[reply.key] }
   }
   const target = phase.kind === 'partner'
-    ? 'Compare these two scenes: ' + task.photos.slice(2).join(' / ') + '. Question: ' + phase.prompt
+    ? 'Respond to the task using these photos: ' + task.photos.slice(phase.photoFrom, (phase.photoFrom ?? 0) + (phase.photoCount ?? 0)).join(' / ') + '. Question: ' + phase.prompt
     : phase.part === 3 && phase.index === 2 ? 'Reach agreement now. ' + phase.prompt : phase.prompt
-  const level = isLevel(getRunRow(activeAttempt(id, true).run_id).level) ? getRunRow(activeAttempt(id, true).run_id).level as Level : DEFAULT_LEVEL
   const text = (await recordedReply(task, phase.part, phase.kind === 'partner' ? [] : history, target, level)).reply
   const media = await synthesize({ id: phase.id, lines: [{ voice: 1, text }] }, id, undefined, 'partner')
   const turn = { id: requestId, part: phase.part, role: 'partner' as const, at: Date.now(), text, media }
@@ -182,7 +183,7 @@ export function liveInstructions(phase: Phase, ideas: string[], history: Turn[])
 }
 
 async function openVoice(id: string, phaseId: string, sdp: string) {
-  const { phase, task, source, attempt } = loadPhase(id, phaseId)
+  const { phase, task, source } = loadPhase(id, phaseId)
   if (source !== 'ai' || !hasKey()) throw new AppError(400, 'Live voice requires the OpenAI API.', 'credential')
   if (phase.kind !== 'dialogue') throw new AppError(400, 'This stage uses recorded turns.')
   if (!sdp.startsWith('v=0')) throw new AppError(400, 'Invalid audio offer.')
@@ -217,7 +218,7 @@ async function openVoice(id: string, phaseId: string, sdp: string) {
     settleUncertain(ledger)
     throw new AppError(502, 'OpenAI did not return a session ID.', 'provider')
   }
-  const ends = Math.min(Date.now() + (phase.seconds + 12) * 1000, attempt.ends_at ?? Infinity)
+  const ends = Date.now() + (phase.seconds + 12) * 1000
   run("INSERT INTO voice_sessions (id, attempt_id, ledger_id, ends_at, status) VALUES (?, ?, ?, ?, 'active')", call, id, ledger, ends)
   const socket = new WebSocket('wss://api.openai.com/v1/realtime?call_id=' + encodeURIComponent(call), { headers: { Authorization: authorization } })
   const close = () => withPractice(scope, () => { void closeVoice(call) })

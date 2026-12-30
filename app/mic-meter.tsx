@@ -2,10 +2,12 @@
 
 import { useEffect, useRef, useState } from 'react'
 import { turnDetector } from '../lib/turn-detection'
+import { useStudentText } from './student-language'
 
 export default function MicMeter({ input, automatic, onSilence }: {
   input: MediaStream; automatic: boolean; onSilence: () => void
 }) {
+  const { t } = useStudentText()
   const meter = useRef<HTMLDivElement>(null)
   const finish = useRef(onSilence)
   const [unavailable, setUnavailable] = useState(false)
@@ -33,6 +35,6 @@ export default function MicMeter({ input, automatic, onSilence }: {
     } catch { setUnavailable(true) }
     return () => { clearInterval(timer); void context?.close() }
   }, [input, automatic])
-  return unavailable ? <small>Use End my turn to send your answer.</small> :
-    <div className="mic-level" aria-label="Microphone level" ref={meter}><span /></div>
+  return unavailable ? <small>{t('Use End my turn to send your answer.')}</small> :
+    <div className="mic-level" aria-label={t('Microphone level')} ref={meter}><span /></div>
 }

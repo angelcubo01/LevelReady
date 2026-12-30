@@ -1,6 +1,11 @@
 import { all, AppError, fromJson } from './db'
-import { PAPERS, PAPER_IDS, answerText, hasSolutions, overallScore, taskKey, type Paper, type Question, type Report, type Scope, type Unit, type UnitStatus } from './exam'
-import { getRunRow, materialNumber } from './runs'
+import { PAPER_IDS, answerText, hasSolutions, taskKey, type Paper, type Question, type Report, type Scope, type Unit, type UnitStatus } from './exam'
+import { DEFAULT_LEVEL, levelOf, levelOverall, partSpec } from './levels'
+import { getRunRow, materialNumber, readyUnits, reportForView } from './runs'
+import type { StudentLocale } from './student-locale'
+import { studentText } from './student-text'
+import { feedbackInLanguage } from './feedback-language'
+import { isRangeHeading } from './ai-level'
 
 const esc = (value: unknown) => String(value ?? '').replace(/[&<>"']/g, ch =>
   ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[ch]!)
@@ -34,10 +39,9 @@ function options(question: Question, solved: boolean) {
 
 function printExercises(unit: Unit, solved: boolean, responses?: Record<string, string>) {
   const { questions, paper, part } = unit
-  const reading = paper === 'reading'
-  const cloze = reading && part === 1
-  const matching = (reading && [6, 7].includes(part)) || (paper === 'listening' && part === 3)
-  const shared = matching && questions.length > 0 && questions.every(q =>
+  const spec = partSpec(unit.level ?? DEFAULT_LEVEL, paper, part)
+  const cloze = spec?.kind === 'mc-cloze'
+  const shared = spec?.shared && questions.length > 0 && questions.every(q =>
     q.options.length === questions[0].options.length && q.options.every((o, i) =>
       o.id === questions[0].options[i].id && o.text === questions[0].options[i].text))
   const response = (q: Question) => responses?.[taskKey(paper, part, q.id)] || 'No answer'
@@ -70,11 +74,13 @@ function printExercises(unit: Unit, solved: boolean, responses?: Record<string, 
     if (inText && (shared || !q.options.length)) return ''
     let row = '<b class="number">' + q.number + '.</b> '
     if (inText) return '<div class="question choices">' + row + options(q, solved) + '</div>'
-    const marker = paper === 'listening' && part === 2 ? /_{3,}/ : /\{\{\d+\}\}/
+    const marker = spec?.kind === 'gap-fill' ? /_{3,}/ : /\{\{\d+\}\}/
     const inline = marker.test(q.prompt)
     const prompt = lines(q.prompt).replace(marker, () => field(q))
     if (shared) {
-      row += prompt + ' ' + (solved ? '<b class="correct-option">' + esc(q.key.answers[0]) + '</b>' : field(q))
+      // Saved exams may hold the statement in stem and a range in prompt, so show whichever is the statement.
+      const statement = isRangeHeading(q.prompt) && q.stem ? esc(q.stem) : prompt
+      row += statement + ' ' + (solved ? '<b class="correct-option">' + esc(q.key.answers[0]) + '</b>' : field(q))
     } else {
       row += stem(q) + ' ' + prompt
       if (q.options.length) {
@@ -89,9 +95,12 @@ function printExercises(unit: Unit, solved: boolean, responses?: Record<string, 
 const safeMedia = (url: string) => /^\/api\/assets\/[a-f0-9-]{36}$/.test(url) || /^\/demo\/(?:(?:b1|b2|c1)\/)?[a-z0-9-]+\.(?:webp|png|jpg|wav)$/.test(url)
 const card = (title: string, value: string) => '<section class="card"><h3>' + esc(title) + '</h3>' + value + '</section>'
 
-export function printable(id: string, mode: string) {
+export function printable(id: string, mode: string, locale: StudentLocale = 'en') {
   if (!['blank', 'solutions', 'corrected'].includes(mode)) throw new AppError(400, 'Choose a print version.')
+  const language = mode === 'corrected' ? locale : 'en'
+  const t = (source: string) => studentText(language, source)
   const origin = getRunRow(id)
+  const spec = levelOf(origin.level)
   const scope = fromJson<Scope>(origin.scope)
   const rows = all<UnitStatus & { content: string | null }>('SELECT paper,part,state,content FROM units WHERE run_id=? ORDER BY rowid', id)
   const units = rows.filter(u => u.state === 'ready' && u.content)
@@ -103,14 +112,14 @@ export function printable(id: string, mode: string) {
     ![...new Set(units.map(u => u.paper))].every(p => attempts.some(a => a.paper === p)))) {
     throw new AppError(409, 'Complete and mark every paper in this item before printing corrections.')
   }
-  const heading = 'LevelReady ' + (scope.mode === 'exam' ? 'Exam' : 'Practice') + ' #' + materialNumber(id)
+  const heading = 'LevelReady ' + t(scope.mode === 'exam' ? 'Exam' : 'Practice') + ' #' + materialNumber(id)
   const allReports = mode === 'corrected' ? attempts.filter(a => a.report).map(a => fromJson<Report>(a.report!)) : []
-  const total = overallScore(allReports.flatMap(report => report.skills))
-  let content = '<header class="cover"><h1>' + esc(heading) + '</h1><span>' +
-    (mode === 'blank' ? 'Candidate paper' : mode === 'solutions' ? 'Paper and answer key' : 'Answers and feedback') +
+  const total = levelOverall(origin.level, allReports.flatMap(report => report.skills))
+  let content = '<header class="cover"><h1>' + esc(heading) + '</h1><span>' + esc(spec.exam) + ' · ' +
+    t(mode === 'blank' ? 'Candidate paper' : mode === 'solutions' ? 'Paper and answer key' : 'Answers and feedback') +
     '</span>' + (mode === 'blank' ? '<span class="meta">Name __________________________ &nbsp; Date ______________</span>' : '') +
     (partial ? '<p><strong>Partial paper</strong> · ' + units.length + ' of ' + rows.length + ' parts ready. Unfinished parts are omitted.</p>' : '') +
-    (mode === 'corrected' ? '<p>Overall estimated score · ' + (total.overall ?? 'Not available') + (total.grade ? ' · ' + esc(total.grade) : '') + '</p>' : '') + '</header>'
+    (mode === 'corrected' ? '<p>' + t('Overall estimated score') + ' · ' + (total.overall ?? t('Not available')) + (total.grade ? ' · ' + esc(t(total.grade)) : '') + '</p>' : '') + '</header>'
 
   for (const paper of PAPER_IDS) {
     const paperUnits = units.filter(u => u.paper === paper).map(u => fromJson<Unit>(u.content!)).sort((a,b) => a.part - b.part)
@@ -118,12 +127,14 @@ export function printable(id: string, mode: string) {
     const solved = mode === 'solutions' && (paper === 'reading' || paper === 'listening')
     const saved = mode === 'corrected' ? attempts.find(a => a.paper === paper) : undefined
     const answers = saved ? fromJson<Record<string,string>>(saved.answers) : {}
-    const report = saved?.report ? fromJson<Report>(saved.report) : undefined
-    content += '<article class="paper ' + paper + '"><div class="paper-title"><h1>' + esc(PAPERS[paper].label) + '</h1>' +
-      PAPERS[paper].minutes + ' minutes · ' + paperUnits.length + (paperUnits.length === 1 ? ' part' : ' parts') + '</div>'
+    const report = saved?.report ? reportForView(fromJson<Report>(saved.report), readyUnits(id, paper)) : undefined
+    const details = spec.papers[paper]
+    const minutes = scope.part ? details.parts[scope.part - 1]?.minutes ?? details.minutes : details.minutes
+    content += '<article class="paper ' + paper + '"><div class="paper-title"><h1>' + esc(details.label) + '</h1>' +
+      minutes + ' minutes · ' + paperUnits.length + (paperUnits.length === 1 ? ' part' : ' parts') + '</div>'
     if (paper === 'listening') content += '<p class="instructions">Play the recordings in LevelReady.</p>'
     for (const unit of paperUnits) {
-      content += '<section class="part p' + unit.part + '"><h2>Part ' + unit.part + ' · ' + esc(unit.title) +
+      content += '<section class="part p' + unit.part + '" lang="en"><h2>Part ' + unit.part + ' · ' + esc(unit.title) +
         '</h2><p class="instructions">' + lines(unit.instructions) + '</p>'
       content += printExercises(unit, solved, saved ? answers : undefined)
       for (const task of unit.writing) {
@@ -147,7 +158,7 @@ export function printable(id: string, mode: string) {
       content += '</section>'
     }
     if (solved || mode === 'corrected') {
-      content += '<section class="answer-key"><h2>' + (mode === 'solutions' ? 'Answer key' : 'Results and feedback') + '</h2>'
+      content += '<section class="answer-key"><h2>' + t(mode === 'solutions' ? 'Answer key' : 'Results and feedback') + '</h2>'
       if (solved) for (const unit of paperUnits) {
         if (unit.questions.length) content += card('Part ' + unit.part, '<div class="key-grid">' + unit.questions.map(q => '<div><b>' + q.number + '</b> ' + esc(q.key.answers.join(' / ')) + '</div>').join('') + '</div>')
       }
@@ -157,22 +168,23 @@ export function printable(id: string, mode: string) {
         ).map(text => '<p>' + text + '</p>').join(''))
       }
       if (mode === 'corrected' && report) {
-        content += '<div class="score-grid">' + report.skills.map(score => '<div><b>' + esc(score.skill) + '</b><br>' + score.raw + ' / ' + score.max + ' · Scale ' + (score.scale ?? '&lt;122') + (score.outside ? '*' : '') + '</div>').join('') + '</div>'
-        if (report.overall !== null) content += para('Overall estimate ' + report.overall + (report.grade ? ' · ' + report.grade : ''))
-        for (const f of report.parts) {
-          content += card(f.title + (f.points !== null ? ' · ' + f.points + ' / ' + f.max : ''), para(f.summary) +
-            (f.outcomes?.map(o => '<p><b>Question ' + o.number + ' · ' + o.earned + '/' + o.max + '</b><br>Your answer: ' + esc(o.answer || 'No answer') + '<br>Correct: ' + esc(o.correct.join(' / ')) + '<br>' + esc(o.explanation) + '</p>').join('') || '') +
-            (f.criteria?.map(c => '<p><b>' + esc(c.name) + ' · ' + (c.score ?? 'Not assessed') + '/5</b><br>' + esc(c.evidence) + '<br>' + esc(c.advice) + '</p>').join('') || '') +
-            (f.strengths?.length ? '<p><b>Strengths</b> ' + esc(f.strengths.join(' ')) + '</p>' : '') +
-            para('Improve: ' + f.priority) + para('Practice: ' + f.exercise) + (f.revision ? para('Revision: ' + f.revision) : ''))
+        content += '<div class="score-grid">' + report.skills.map(score => '<div><b>' + esc(t(score.skill)) + '</b><br>' + score.raw + ' / ' + score.max + ' · ' + t('Scale') + ' ' + (score.scale ?? '&lt;' + spec.scalePoints[0]) + (score.outside ? '*' : '') + '</div>').join('') + '</div>'
+        if (report.overall !== null) content += para(t('Overall estimate') + ' ' + report.overall + (report.grade ? ' · ' + t(report.grade) : ''))
+        for (const part of report.parts) {
+          const f = feedbackInLanguage(part, language)
+          content += card(t(f.title) + (f.points !== null ? ' · ' + f.points + ' / ' + f.max : ''), para(f.summary) +
+            (f.outcomes?.map(o => '<p><b>' + studentText(language, 'Question {n}', { n: o.number }) + ' · ' + o.earned + '/' + o.max + '</b><br>' + t('Your answer') + ': ' + (o.answer ? '<span lang="en">' + esc(o.answer) + '</span>' : t('No answer')) + '<br>' + t('Correct') + ': <span lang="en">' + esc(o.correct.join(' / ')) + '</span><br>' + esc(o.explanation) + (o.earned < o.max && o.distractors ? '<br>' + esc(o.distractors) : '') + '</p>').join('') || '') +
+            (f.criteria?.map(c => '<p><b>' + esc(t(c.name)) + ' · ' + (c.score ?? t('Not assessed')) + '/5</b><br>' + esc(c.evidence) + '<br>' + esc(c.advice) + '</p>').join('') || '') +
+            (f.strengths?.length ? '<p><b>' + t('Strengths') + '</b> ' + esc(f.strengths.join(' ')) + '</p>' : '') +
+            para(t('Improve') + ': ' + f.priority) + para(t('Practice') + ': ' + f.exercise) + (f.revision ? '<p>' + t('Revision') + ': <span lang="en">' + lines(f.revision) + '</span></p>' : ''))
         }
-        if (report.turns?.length) content += card('Speaking transcript', report.turns.map(t => '<p><b>' + esc(t.role) + '</b> ' + lines(t.text) + '</p>').join(''))
+        if (report.turns?.length) content += card(t('Speaking transcript'), report.turns.map(turn => '<p><b>' + esc(t(turn.role === 'candidate' ? 'You' : turn.role === 'partner' ? 'Partner' : 'Examiner')) + '</b> <span lang="en">' + lines(turn.text) + '</span></p>').join(''))
       }
       content += '</section>'
     }
     content += '</article>'
   }
-  return new Response(`<!doctype html><html lang="en"><head><meta charset="utf-8"><title>${esc(heading)} · ${esc(mode)}</title>
+  return new Response(`<!doctype html><html lang="${language}"><head><meta charset="utf-8"><title>${esc(heading)} · ${esc(language === 'es' ? 'Corrección' : mode)}</title>
   <style>
   @page {
     size: A4;

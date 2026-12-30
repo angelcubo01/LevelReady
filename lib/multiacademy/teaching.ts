@@ -4,8 +4,10 @@ import { resolve } from 'node:path'
 import { z } from 'zod'
 import { all, AppError, assignMaterialNumbers, dataDir, now, one, run, transaction } from '../db'
 import { aiUsable } from '../ai'
-import type { Scope, Source } from '../exam'
-import { getAttempt, getRun, listRuns, materialNumber } from '../runs'
+import { unitsFor, type Paper, type Scope, type Source } from '../exam'
+import { levelOf, type Level } from '../levels'
+import { unlinkMedia } from '../media'
+import { getAttempt, getRun, listRuns } from '../runs'
 import type { Identity } from './auth'
 import { withPractice, type PracticeContext } from './practice-context'
 import { notify, personName, teaches } from './relations'
@@ -41,6 +43,7 @@ export const groupChange = z.discriminatedUnion('action', [
   z.object({ action: z.literal('edit'), groupId: id, ...groupFields }),
   z.object({ action: z.literal('status'), groupId: id, active: z.boolean() }),
   z.object({ action: z.literal('delete'), groupId: id }),
+  z.object({ action: z.literal('addMembers'), groupId: id, userIds: z.array(id).min(1).max(220) }),
   z.object({ action: z.literal('add'), groupId: id, userId: id }),
   z.object({ action: z.literal('remove'), groupId: id, userId: id }),
 ])
@@ -104,11 +107,18 @@ export function changeGroup(user: Identity, raw: unknown, academyId?: string | n
       run('UPDATE academy_groups SET name=?,description=?,academic_year=?,level=? WHERE id=?', change.name, change.description, change.academicYear, change.level, group.id)
     } else if (change.action === 'status') run('UPDATE academy_groups SET active=? WHERE id=?', Number(change.active), group.id)
     else if (change.action === 'delete') {
+      // Material opened to the group closes with it. Copies students already started stay theirs.
+      if (one("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='library_access'")) {
+        run('UPDATE library_access SET closed_at=COALESCE(closed_at,?) WHERE group_id=?', now(), group.id)
+      }
       run('DELETE FROM group_members WHERE group_id=?', group.id)
       run('DELETE FROM academy_groups WHERE id=?', group.id)
-    } else if (change.action === 'add') {
-      requireMember(group, change.userId)
-      run('INSERT OR IGNORE INTO group_members (academy_id,group_id,user_id) VALUES (?,?,?)', group.academy_id, group.id, change.userId)
+    } else if (change.action === 'add' || change.action === 'addMembers') {
+      const members = change.action === 'add' ? [change.userId] : change.userIds
+      for (const userId of members) {
+        requireMember(group, userId)
+        run('INSERT OR IGNORE INTO group_members (academy_id,group_id,user_id) VALUES (?,?,?)', group.academy_id, change.groupId, userId)
+      }
     } else run('DELETE FROM group_members WHERE group_id=? AND user_id=?', group.id, change.userId)
     run("INSERT INTO audit_logs (id,actor_id,academy_id,action,result,created_at) VALUES (?,?,?,?,'completed',?)", randomUUID(), user.id, group.academy_id, 'group_' + change.action, now())
   })
@@ -117,27 +127,32 @@ export function changeGroup(user: Identity, raw: unknown, academyId?: string | n
 
 /* ---------- Teacher workspace ---------- */
 
-type StudentRow = { id: string; name: string; email: string; last_login_at: string | null }
+type StudentRow = { id: string; name: string; email: string; last_login_at: string | null; level: Level }
 
 export function teacherOverview(teacher: Identity) {
   requireTeacher(teacher)
-  const students = all<StudentRow>(`SELECT DISTINCT u.id, u.first_name || ' ' || u.last_name AS name, u.email, u.last_login_at
+  const students = all<StudentRow>(`SELECT DISTINCT u.id, u.first_name || ' ' || u.last_name AS name, u.email, u.last_login_at, u.level
     FROM teacher_students t JOIN users u ON u.id=t.student_id WHERE t.teacher_id=? ORDER BY u.last_name, u.first_name`, teacher.id)
-  const groups = all<{ id: string; name: string; level: string; student_id: string }>(`SELECT g.id,g.name,g.level,s.user_id AS student_id
+  const generation = one("SELECT 1 FROM pragma_table_info('academy_groups') WHERE name='student_generation'") ? 'g.student_generation' : '1'
+  const groups = all<{ id: string; name: string; level: string; student_id: string | null; generation: number }>(`SELECT g.id,g.name,g.level,s.user_id AS student_id,${generation} AS generation
     FROM group_members me JOIN academy_groups g ON g.id=me.group_id AND g.active=1
-    JOIN group_members s ON s.group_id=g.id JOIN users u ON u.id=s.user_id AND u.role='STUDENT' AND u.active=1
-    WHERE me.user_id=? ORDER BY g.name`, teacher.id)
+    LEFT JOIN (group_members s JOIN users u ON u.id=s.user_id AND u.role='STUDENT' AND u.active=1) ON s.group_id=g.id
+    WHERE me.user_id=? AND g.academy_id=? ORDER BY g.name`, teacher.id, teacher.academyId!)
   const pending = all<{ attempt_id: string; student_id: string; sent_at: string; paper: string }>(`SELECT r.attempt_id,r.student_id,r.sent_at,a.paper
     FROM teacher_reviews r JOIN attempts a ON a.id=r.attempt_id JOIN teacher_students t ON t.student_id=r.student_id AND t.teacher_id=?
     WHERE r.state='pending' ORDER BY r.sent_at`, teacher.id)
   const names = new Map(students.map(student => [student.id, student.name]))
+  const memberships = Map.groupBy(groups, group => group.student_id)
   return {
-    students: students.map(student => ({
-      id: student.id, name: student.name, email: student.email, lastLoginAt: student.last_login_at,
-      groups: groups.filter(group => group.student_id === student.id).map(group => group.name),
-      pendingReviews: pending.filter(item => item.student_id === student.id).length,
-    })),
-    groups: [...new Map(groups.map(group => [group.id, { id: group.id, name: group.name, level: group.level }])).values()],
+    students: students.map(student => {
+      const studentGroups = memberships.get(student.id) ?? []
+      return {
+        id: student.id, name: student.name, email: student.email, lastLoginAt: student.last_login_at, level: student.level,
+        groups: studentGroups.map(group => group.name), groupIds: studentGroups.map(group => group.id),
+        pendingReviews: pending.filter(item => item.student_id === student.id).length,
+      }
+    }),
+    groups: [...new Map(groups.map(group => [group.id, { id: group.id, name: group.name, level: group.level, studentGeneration: Boolean(group.generation) }])).values()],
     reviews: pending.map(item => ({ attemptId: item.attempt_id, studentId: item.student_id, student: names.get(item.student_id) ?? '', paper: item.paper, sentAt: item.sent_at })),
     aiAvailable: withPractice({ userId: teacher.id, academyId: teacher.academyId! }, aiUsable),
   }
@@ -166,29 +181,12 @@ export function studentAttempt(teacher: Identity, studentId: string, attemptId: 
 /* ---------- Sending an exam ---------- */
 
 export const sendInput = z.object({
-  runId: id, studentIds: z.array(id).min(1).max(200), title: z.string().trim().min(1).max(120),
+  runId: id, groupId: id.optional(), studentIds: z.array(id).min(1).max(200), title: z.string().trim().min(1).max(120),
   dueAt: z.iso.date().nullable().default(null), marking: z.enum(['auto', 'teacher']).default('auto'),
 })
 
 const mediaFolder = () => resolve(dataDir, 'media')
 const assetPattern = /\/api\/assets\/([\da-f-]{36})/gi
-
-/** Give the student their own copy of every recording and image in the exam. */
-async function cloneMedia(content: string[], studentId: string, academyId: string) {
-  const ids = new Set(content.flatMap(text => [...text.matchAll(assetPattern)].map(match => match[1])))
-  const mapping = new Map<string, string>()
-  await mkdir(mediaFolder(), { recursive: true })
-  for (const original of ids) {
-    const info = one<{ mime: string; duration: number; segments: string }>('SELECT mime,duration,segments FROM media WHERE id=?', original)
-    if (!info) continue
-    const copy = randomUUID()
-    await copyFile(resolve(mediaFolder(), original), resolve(mediaFolder(), copy)).catch(() => undefined)
-    mapping.set(original, copy)
-    run('INSERT INTO media (id,mime,owner,duration,segments) VALUES (?,?,NULL,?,?)', copy, info.mime, info.duration, info.segments)
-    run('UPDATE personal_media SET user_id=?, academy_id=? WHERE media_id=?', studentId, academyId, copy)
-  }
-  return (text: string) => text.replace(assetPattern, (whole, found: string) => mapping.has(found) ? '/api/assets/' + mapping.get(found) : whole)
-}
 
 /** An exam made by any active teacher of the academy, as a teacher may reuse it: only finished originals, never a student's copy. */
 const sharedExam = `FROM runs r JOIN run_ownership o ON o.run_id=r.id
@@ -196,53 +194,86 @@ const sharedExam = `FROM runs r JOIN run_ownership o ON o.run_id=r.id
   WHERE o.academy_id=? AND r.id NOT IN (SELECT run_id FROM sent_exams) AND r.id NOT IN (SELECT run_id FROM material_links)
   AND EXISTS (SELECT 1 FROM units x WHERE x.run_id=r.id)
   AND NOT EXISTS (SELECT 1 FROM units x WHERE x.run_id=r.id AND (x.state<>'ready' OR x.content IS NULL))`
+const unitCount = '(SELECT COUNT(*) FROM units x WHERE x.run_id=r.id) AS unit_count'
+const completeExam = (row: { scope: string; level: Level; unit_count: number }) =>
+  row.unit_count === unitsFor(JSON.parse(row.scope) as Scope, row.level).length
 
-/** Exams the academy's teachers already generated, so the next teacher can send one without paying to generate it again. */
-export function sharedLibrary(teacher: Identity) {
-  requireTeacher(teacher)
-  return all<{ id: string; level: string; scope: string; source: string; created_at: string; author_id: string; author: string }>(
-    `SELECT r.id,r.level,r.scope,r.source,r.created_at,u.id AS author_id,u.first_name || ' ' || u.last_name AS author ${sharedExam}
-     ORDER BY r.created_at DESC LIMIT 300`, teacher.academyId!,
-  ).map(row => ({
-    id: row.id, level: row.level, scope: JSON.parse(row.scope) as Scope, source: row.source as Source, createdAt: row.created_at,
-    author: row.author, mine: row.author_id === teacher.id, number: materialNumber(row.id),
-  }))
-}
-
+/** Sends a copy of an exam from the academy straight to chosen students. The shared library (library-access.ts) is the usual way. */
 export async function sendExam(teacher: Identity, raw: unknown) {
   requireTeacher(teacher)
   const input = sendInput.parse(raw)
+  const academyId = teacher.academyId!
   const students = [...new Set(input.studentIds)]
-  for (const studentId of students) if (!teaches(teacher.id, studentId)) throw new AppError(404, 'One of the students is not in your groups.')
-  // The exam is the teacher's own, or one a colleague in the same academy made. Both are copied, never regenerated.
-  const original = one<{ id: string }>(`SELECT r.id ${sharedExam} AND r.id=?`, teacher.academyId!, input.runId)
-  if (!original) throw new AppError(404, 'Exam not found.')
-  const units = all<{ paper: string; part: number; content: string }>("SELECT paper,part,content FROM units WHERE run_id=? AND state='ready' AND content IS NOT NULL ORDER BY rowid", original.id)
-  const source = one<{ source: Source; scope: string; level: string }>('SELECT source,scope,level FROM runs WHERE id=?', original.id)!
-  const sent: string[] = []
-  for (const studentId of students) {
-    const clone = await cloneMedia(units.map(unit => unit.content), studentId, teacher.academyId!)
-    const runId = randomUUID()
-    transaction(() => {
-      // The student's copy is created inside their library, so it is theirs and can be deleted like any other exam.
-      withPractice({ userId: studentId, academyId: teacher.academyId! }, () => {
-        run('INSERT INTO runs (id,source,scope,created_at,level) VALUES (?,?,?,?,?)', runId, source.source, source.scope, now(), source.level)
-        assignMaterialNumbers()
-        for (const unit of units) run("INSERT INTO units (run_id,paper,part,state,content) VALUES (?,?,?,'ready',?)", runId, unit.paper, unit.part, clone(unit.content))
-        run('INSERT INTO sent_exams (id,academy_id,student_id,teacher_id,teacher_name,run_id,title,due_at,sent_at,policy) VALUES (?,?,?,?,?,?,?,?,?,?)',
-          randomUUID(), teacher.academyId!, studentId, teacher.id, personName(teacher.id), runId, input.title, input.dueAt, now(), input.marking)
-      })
-    })
-    notify([studentId], personName(teacher.id) + ' sent you "' + input.title + '".', '?view=run&id=' + runId)
-    sent.push(studentId)
+  const validate = () => {
+    requireTeacher(teacher)
+    const original = one<{ id: string; source: Source; scope: string; level: Level; author_id: string; unit_count: number }>(
+      `SELECT r.id,r.source,r.scope,r.level,o.user_id AS author_id,${unitCount} ${sharedExam} AND r.id=?`, academyId, input.runId)
+    if (!original || !completeExam(original)) throw new AppError(404, 'Finished exam not found.')
+    for (const studentId of students) {
+      if (!teaches(teacher.id, studentId)) throw new AppError(404, 'One of the students is not in your groups.')
+      if (input.groupId && !one(`SELECT 1 FROM academy_groups g
+        JOIN group_members t ON t.group_id=g.id AND t.user_id=?
+        JOIN group_members s ON s.group_id=g.id AND s.user_id=?
+        WHERE g.id=? AND g.academy_id=? AND g.active=1`, teacher.id, studentId, input.groupId, academyId)) {
+        throw new AppError(404, 'One of the students is not in the selected group.')
+      }
+      if (!one('SELECT 1 FROM users WHERE id=? AND level=?', studentId, original.level)) {
+        throw new AppError(409, 'Choose students who practise ' + levelOf(original.level).exam + ' to send this exam.')
+      }
+    }
+    return original
   }
-  return { sent: sent.length }
+  const original = validate()
+  const units = all<{ paper: Paper; part: number; content: string }>('SELECT paper,part,content FROM units WHERE run_id=? ORDER BY rowid', original.id)
+  const assetIds = new Set(units.flatMap(unit => [...unit.content.matchAll(assetPattern)].map(match => match[1])))
+  const assets = [...assetIds].map(assetId => {
+    const info = one<{ id: string; mime: string; duration: number; segments: string }>(`SELECT m.id,m.mime,m.duration,m.segments
+      FROM media m JOIN personal_media o ON o.media_id=m.id WHERE m.id=? AND o.user_id=? AND o.academy_id=?`, assetId, original.author_id, academyId)
+    if (!info) throw new AppError(409, 'A recording or image for this exam is unavailable.')
+    return info
+  })
+  const recipients = students.map(studentId => ({ studentId, runId: randomUUID(), copies: new Map(assets.map(asset => [asset.id, randomUUID()])) }))
+  try {
+    if (assets.length) {
+      await mkdir(mediaFolder(), { recursive: true })
+      for (const { copies } of recipients) {
+        for (const [assetId, copy] of copies) {
+          await copyFile(resolve(mediaFolder(), assetId), resolve(mediaFolder(), copy))
+            .catch(() => { throw new AppError(409, 'A recording or image for this exam could not be copied.') })
+        }
+      }
+    }
+    transaction(() => {
+      validate()
+      const teacherName = personName(teacher.id)
+      for (const { studentId, runId, copies } of recipients) {
+        withPractice({ userId: studentId, academyId }, () => {
+          for (const asset of assets) run('INSERT INTO media (id,mime,owner,duration,segments) VALUES (?,?,NULL,?,?)', copies.get(asset.id)!, asset.mime, asset.duration, asset.segments)
+          run('INSERT INTO runs (id,source,scope,created_at,level) VALUES (?,?,?,?,?)', runId, original.source, original.scope, now(), original.level)
+          for (const unit of units) {
+            const content = unit.content.replace(assetPattern, (_, assetId: string) => '/api/assets/' + copies.get(assetId)!)
+            run("INSERT INTO units (run_id,paper,part,state,content) VALUES (?,?,?,'ready',?)", runId, unit.paper, unit.part, content)
+          }
+          run('INSERT INTO sent_exams (id,academy_id,student_id,teacher_id,teacher_name,run_id,title,due_at,sent_at,policy) VALUES (?,?,?,?,?,?,?,?,?,?)',
+            randomUUID(), academyId, studentId, teacher.id, teacherName, runId, input.title, input.dueAt, now(), input.marking)
+          notify([studentId], teacherName + ' sent you "' + input.title + '".', '?view=run&id=' + runId)
+        })
+      }
+      assignMaterialNumbers()
+    })
+  } catch (error) {
+    await unlinkMedia(recipients.flatMap(({ copies }) => [...copies.values()]))
+    throw error
+  }
+  return { sent: students.length }
 }
 
 export function sentList(teacher: Identity) {
   requireTeacher(teacher)
+  // Copies started from the library appear with what the teacher opened, not here.
+  const library = one("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='library_copies'") ? ' AND run_id NOT IN (SELECT run_id FROM library_copies)' : ''
   return all<{ id: string; student_id: string; title: string; sent_at: string; due_at: string | null; run_id: string; policy: string }>(
-    'SELECT id,student_id,title,sent_at,due_at,run_id,policy FROM sent_exams WHERE teacher_id=? ORDER BY sent_at DESC LIMIT 200', teacher.id,
+    'SELECT id,student_id,title,sent_at,due_at,run_id,policy FROM sent_exams WHERE teacher_id=?' + library + ' ORDER BY sent_at DESC LIMIT 200', teacher.id,
   ).map(row => {
     const attempts = all<{ paper: string; state: string }>('SELECT paper,state FROM attempts WHERE run_id=?', row.run_id)
     return { id: row.id, student: personName(row.student_id), title: row.title, sentAt: row.sent_at, dueAt: row.due_at, marking: row.policy,
@@ -253,7 +284,7 @@ export function sentList(teacher: Identity) {
 export const markInput = z.union([
   z.object({ mode: z.literal('ai') }),
   z.object({ mode: z.literal('manual'), parts: z.array(z.object({
-    part: z.number().int().min(0).max(2), points: z.number().int().min(0).max(60).nullable(), summary: z.string().max(1500),
+    part: z.number().int().min(0).max(2), points: z.number().int().min(0).max(75).nullable(), summary: z.string().max(1500),
     strengths: z.array(z.string().max(400)).max(6).optional(), priority: z.string().max(800).optional(), exercise: z.string().max(800).optional(),
     criteria: z.array(z.object({ name: z.string().max(60), score: z.number().min(0).max(5).nullable(), comment: z.string().max(800).optional() })).max(6).optional(),
   })).min(1).max(5) }),

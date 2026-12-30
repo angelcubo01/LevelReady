@@ -14,13 +14,14 @@ function mediaOwnership() {
 
 type MediaRow = { id: string; mime: string; owner: string | null; duration: number; segments: string }
 import { demoVoice } from './demo'
-import { demoExchanges } from './speaking'
+import { demoExchangesFor, demoVoiceFor } from './demo/registry'
+import { LEVEL_IDS } from './levels'
 export { demoUnits, demoVoice } from './demo'
 
 // Bundled partner clips have no database media row. Restore them on review
 // without writing a copy of the same recording for each practice attempt.
-const sampleReplies = new Map(Object.entries(demoExchanges).flatMap(([phase, replies]) =>
-  replies.map((text, index) => [text, demoVoice['partner-' + phase + '-' + index]] as const)))
+const sampleReplies = new Map(LEVEL_IDS.flatMap(level => Object.entries(demoExchangesFor(level)).flatMap(([phase, replies]) =>
+  replies.map((text, index) => [text, demoVoiceFor(level)['partner-' + phase + '-' + index]] as const))))
 
 const folder = () => resolve(dataDir, 'media')
 const pathFor = (id: string) => resolve(folder(), id)

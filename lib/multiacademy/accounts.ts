@@ -1,29 +1,32 @@
-import { randomUUID } from 'node:crypto'
+import { randomBytes, randomUUID } from 'node:crypto'
 import { z } from 'zod'
 import { all, AppError, now, one, run, transaction } from '../db'
 import { unlinkMedia } from '../media'
-import { cancelGeneration } from '../runs'
+import { cancelGeneration, ensureStarterDemo } from '../runs'
 import { closeWorkspaceVoice } from '../voice'
 import { DEFAULT_LEVEL, LEVEL_IDS } from '../levels'
 import { hashPassword, type Identity, type Role } from './auth'
 import { removeUserData } from './delete-user'
 import { personalAcademyId } from './workspace'
+import { withPractice } from './practice-context'
+import { sendAccessEmail } from './access-email'
+import { studentLanguage } from './student-language'
 
-type Account = { id: string; first_name: string; last_name: string; email: string; role: Role; active: number; academy_id: string | null; academy_name: string | null; must_change_password: number; last_login_at: string | null; ai_blocked: number; parts_only: number; level: string }
+type Account = { id: string; first_name: string; last_name: string; email: string; role: Role; active: number; academy_id: string | null; academy_name: string | null; must_change_password: number; last_login_at: string | null; ai_blocked: number; parts_only: number; level: string; ai_budget_micros: number | null }
 const person = z.object({
   firstName: z.string().trim().min(1).max(80), lastName: z.string().trim().min(1).max(80),
   email: z.email().max(254).transform(value => value.toLowerCase()),
 })
 const id = z.string().min(1).max(100)
-const password = z.string().min(8).max(256)
 const changes = z.discriminatedUnion('action', [
-  person.extend({ action: z.literal('create'), academyId: id.optional(), role: z.enum(['ACADEMY_ADMIN', 'TEACHER', 'STUDENT']), password, level: z.enum(LEVEL_IDS).optional() }),
+  person.extend({ action: z.literal('create'), academyId: id.optional(), role: z.enum(['ACADEMY_ADMIN', 'TEACHER', 'STUDENT']), level: z.enum(LEVEL_IDS).optional() }).strict(),
   z.object({ action: z.literal('level'), userId: id, level: z.enum(LEVEL_IDS) }),
   person.extend({ action: z.literal('edit'), userId: id }),
   z.object({ action: z.literal('status'), userId: id, active: z.boolean() }),
-  z.object({ action: z.literal('reset'), userId: id, password }),
+  z.object({ action: z.literal('reset'), userId: id }).strict(),
   z.object({ action: z.literal('delete'), userId: id }),
   z.object({ action: z.literal('ai'), userId: id, blocked: z.boolean() }),
+  z.object({ action: z.literal('ai-budget'), userId: id, monthlyBudgetCents: z.int().min(0).max(100_000_000).nullable() }),
   z.object({ action: z.literal('parts-only'), userId: id, partsOnly: z.boolean() }),
 ])
 
@@ -35,7 +38,8 @@ export function requireManager(user: Identity) {
 }
 
 const selectAccount = `SELECT u.id,u.first_name,u.last_name,u.email,u.role,u.active,u.academy_id,u.must_change_password,u.last_login_at,u.ai_blocked,u.parts_only,u.level,
-  a.name AS academy_name FROM users u LEFT JOIN academies a ON a.id=u.academy_id`
+  a.name AS academy_name,b.month_limit_micros AS ai_budget_micros FROM users u LEFT JOIN academies a ON a.id=u.academy_id
+  LEFT JOIN budget_limits b ON b.academy_id=u.academy_id AND b.user_id=u.id`
 
 export function academyAccounts(user: Identity) {
   requireManager(user)
@@ -49,7 +53,8 @@ export async function changeAccount(user: Identity, raw: unknown) {
   requireManager(user)
   const change = changes.parse(raw)
   const platform = user.role === 'SUPER_ADMIN'
-  const hash = change.action === 'create' || change.action === 'reset' ? await hashPassword(change.password) : null
+  const temporaryPassword = change.action === 'create' || change.action === 'reset' ? randomBytes(18).toString('base64url') : null
+  const hash = temporaryPassword ? await hashPassword(temporaryPassword) : null
   const outcome = transaction(() => {
     requireManager(user)
     if (change.action === 'create') {
@@ -61,9 +66,9 @@ export async function changeAccount(user: Identity, raw: unknown) {
       const userId = randomUUID()
       run(`INSERT INTO users (id,academy_id,email,first_name,last_name,role,password_hash,created_at,level)
         VALUES (?,?,?,?,?,?,?,?,?)`, userId, academyId, change.email, change.firstName, change.lastName, change.role, hash, now(), change.level ?? DEFAULT_LEVEL)
-      run('INSERT INTO user_preferences (user_id) VALUES (?)', userId)
+      run("INSERT INTO user_preferences (user_id,value) VALUES (?,json_object('language','es'))", userId)
       auditAccount(user.id, academyId, 'user_create')
-      return {}
+      return { email: { address: change.email, name: change.firstName, locale: 'es' as const, kind: 'create' as const } }
     }
     const target = one<Account>(selectAccount + ' WHERE u.id=? AND u.role<>\'SUPER_ADMIN\' AND (?=1 OR (u.academy_id=? AND u.role IN (\'TEACHER\',\'STUDENT\')))',
       change.userId, Number(platform), user.academyId)
@@ -84,8 +89,10 @@ export async function changeAccount(user: Identity, raw: unknown) {
     }
     if (change.action === 'level') {
       if (target.role !== 'TEACHER' && target.role !== 'STUDENT') throw new AppError(400, 'Only teachers and students take an exam level.')
-      // Exams already created keep the level they were made with.
       run('UPDATE users SET level=? WHERE id=?', change.level, target.id)
+      if (target.role === 'STUDENT') {
+        withPractice({ userId: target.id, academyId: target.academy_id, studentLevel: change.level }, () => ensureStarterDemo(change.level))
+      }
       auditAccount(user.id, target.academy_id, 'level_' + change.level)
       return {}
     }
@@ -93,6 +100,18 @@ export async function changeAccount(user: Identity, raw: unknown) {
       if (target.role !== 'TEACHER' && target.role !== 'STUDENT') throw new AppError(400, 'Only teachers and students use AI.')
       run('UPDATE users SET ai_blocked=? WHERE id=?', Number(change.blocked), target.id)
       auditAccount(user.id, target.academy_id, change.blocked ? 'ai_block' : 'ai_allow')
+      return {}
+    }
+    if (change.action === 'ai-budget') {
+      if (target.role !== 'STUDENT') throw new AppError(400, 'Only students can have an individual AI limit.')
+      if (change.monthlyBudgetCents === null) {
+        run('DELETE FROM budget_limits WHERE academy_id=? AND user_id=?', target.academy_id, target.id)
+      } else {
+        run(`INSERT INTO budget_limits (academy_id,user_id,month_limit_micros) VALUES (?,?,?)
+          ON CONFLICT(academy_id,user_id) DO UPDATE SET month_limit_micros=excluded.month_limit_micros`,
+          target.academy_id, target.id, change.monthlyBudgetCents * 10_000)
+      }
+      auditAccount(user.id, target.academy_id, change.monthlyBudgetCents === null ? 'ai_budget_clear' : 'ai_budget_set')
       return {}
     }
     if (change.action === 'parts-only') {
@@ -104,7 +123,8 @@ export async function changeAccount(user: Identity, raw: unknown) {
     if (change.action === 'status') run('UPDATE users SET active=? WHERE id=?', Number(change.active), target.id)
     if (change.action === 'reset') run('UPDATE users SET password_hash=?,must_change_password=1 WHERE id=?', hash, target.id)
     auditAccount(user.id, target.academy_id, 'user_' + change.action)
-    if (change.action === 'reset' || (change.action === 'status' && !change.active)) return { closed: { academyId: target.academy_id, userId: target.id } }
+    if (change.action === 'reset') return { closed: { academyId: target.academy_id, userId: target.id }, email: { address: target.email, name: target.first_name, locale: studentLanguage(target.id), kind: 'reset' as const } }
+    if (change.action === 'status' && !change.active) return { closed: { academyId: target.academy_id, userId: target.id } }
     return {}
   })
   if ('closed' in outcome && outcome.closed) closeWorkspaceVoice(outcome.closed.academyId, outcome.closed.userId)
@@ -112,7 +132,9 @@ export async function changeAccount(user: Identity, raw: unknown) {
     for (const runId of outcome.removal.runIds) cancelGeneration(runId)
     await unlinkMedia(outcome.removal.files)
   }
-  return academyAccounts(user)
+  const emailSent = 'email' in outcome && outcome.email && temporaryPassword
+    ? await sendAccessEmail(outcome.email, temporaryPassword) : undefined
+  return { ...academyAccounts(user), emailSent }
 }
 
 function auditAccount(actorId: string, academyId: string, action: string) {

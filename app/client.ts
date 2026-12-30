@@ -1,7 +1,7 @@
-export async function api<T>(path: string, method = 'GET', data?: unknown): Promise<T> {
+export async function api<T>(path: string, method = 'GET', data?: unknown, signal?: AbortSignal): Promise<T> {
   const form = data instanceof FormData
   const response = await fetch('/api/' + path, {
-    method, cache: 'no-store', credentials: 'same-origin',
+    method, signal, cache: 'no-store', credentials: 'same-origin',
     headers: data === undefined || form ? undefined : { 'Content-Type': 'application/json' },
     body: data === undefined ? undefined : form ? data : JSON.stringify(data),
   })

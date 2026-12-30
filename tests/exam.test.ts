@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { currentDemoPath } from '../lib/levels'
 import { test } from 'node:test'
-import { COUNTS, overallScore, scoreScale, submitGraceMs, taskKey, type Skill } from '../lib/exam'
+import { COUNTS, overallScore, scoreScale, taskKey, type Skill } from '../lib/exam'
 import { gradeObjective, mark, redact, scoresFor } from '../lib/marking'
 import { trackFor } from '../lib/listening'
 import { readWave } from '../lib/wave'
@@ -110,16 +110,23 @@ test('reserving and settling charges updates the available budget', async () => 
   assert.equal(getUsage().reserved, 0)
 })
 
-test('expired attempts use the last saved draft', async () => {
+test('overtime stays editable across lists and reopening until manual submission', async () => {
   const { run } = await import('../lib/db')
-  const { createRun, getAttempt, saveAttempt, startAttempt } = await import('../lib/runs')
+  const { createRun, getAttempt, getRun, listRuns, saveAttempt, startAttempt, submitAttempt } = await import('../lib/runs')
   const exam = createRun({ mode: 'exam' }, 'demo')
   const attempt = startAttempt(exam.id, 'reading', true)
   const key = taskKey('reading', 1, 'q1')
   assert.equal(attempt.endsAt! - attempt.startedAt, 75 * 60_000)
-  saveAttempt(attempt.id, { [key]: 'B' }, [])
-  run('UPDATE attempts SET ends_at = ? WHERE id = ?', Date.now() - submitGraceMs - 1, attempt.id)
-  assert.equal(getAttempt(attempt.id).state, 'grading')
+  saveAttempt(attempt.id, { [key]: 'A' }, [])
+  run('UPDATE attempts SET started_at = ?, ends_at = ? WHERE id = ?', Date.now() - 76 * 60_000, Date.now() - 60_000, attempt.id)
+  assert.equal(listRuns().find(item => item.id === exam.id)?.attempts[0].state, 'active')
+  const current = getRun(exam.id).run.attempts[0]
+  assert.equal(current.state, 'active')
+  assert.ok(current.elapsed >= 76 * 60)
+  assert.equal(startAttempt(exam.id, 'reading', true).id, attempt.id)
+  saveAttempt(attempt.id, { [key]: 'B' }, [key])
+  assert.equal(getAttempt(attempt.id).answers[key], 'B')
+  submitAttempt(attempt.id)
   await new Promise(resolve => setImmediate(resolve))
   const submitted = getAttempt(attempt.id)
   assert.equal(submitted.state, 'graded')
@@ -127,23 +134,15 @@ test('expired attempts use the last saved draft', async () => {
   assert.throws(() => saveAttempt(attempt.id, { [key]: 'A' }, []), /submitted/)
 })
 
-test('answers sent just after the clock reaches zero are kept, later ones are not', async () => {
+test('manual submission includes the final answer even long after zero', async () => {
   const { run } = await import('../lib/db')
   const { createRun, getAttempt, saveAttempt, startAttempt, submitAttempt } = await import('../lib/runs')
+  const attempt = startAttempt(createRun({ mode: 'exam' }, 'demo').id, 'reading', true)
   const key = taskKey('reading', 1, 'q1')
-  // Within the grace period: the browser's auto-submit carries the last answer.
-  const late = startAttempt(createRun({ mode: 'exam' }, 'demo').id, 'reading', true)
-  saveAttempt(late.id, { [key]: 'A' }, [])
-  run('UPDATE attempts SET ends_at = ? WHERE id = ?', Date.now() - 2_000, late.id)
-  assert.equal(getAttempt(late.id).state, 'active')
-  submitAttempt(late.id, { [key]: 'B' }, [])
-  assert.equal(getAttempt(late.id).answers[key], 'B')
-  // After the grace period the server closes the attempt with the last saved draft.
-  const closed = startAttempt(createRun({ mode: 'exam' }, 'demo').id, 'reading', true)
-  saveAttempt(closed.id, { [key]: 'A' }, [])
-  run('UPDATE attempts SET ends_at = ? WHERE id = ?', Date.now() - submitGraceMs - 1, closed.id)
-  submitAttempt(closed.id, { [key]: 'B' }, [])
-  assert.equal(getAttempt(closed.id).answers[key], 'A')
+  saveAttempt(attempt.id, { [key]: 'A' }, [])
+  run('UPDATE attempts SET ends_at = ? WHERE id = ?', Date.now() - 60_000, attempt.id)
+  submitAttempt(attempt.id, { [key]: 'B' }, [])
+  assert.equal(getAttempt(attempt.id).answers[key], 'B')
 })
 
 test('free marking resumes by itself after a restart left an attempt waiting', async () => {
@@ -199,11 +198,11 @@ test('a saved API key survives a fresh server process and stays protected on Win
   assert.equal(hasSavedKey(), false)
 })
 
-test('elapsed time stops at submission or the time limit', async () => {
+test('elapsed time continues until submission', async () => {
   const { elapsedSeconds } = await import('../lib/exam')
-  assert.equal(elapsedSeconds(1000, null, null, 24500), 23)
-  assert.equal(elapsedSeconds(1000, 10000, new Date(5000).toISOString()), 4)
-  assert.equal(elapsedSeconds(1000, 10000, new Date(15000).toISOString()), 9)
+  assert.equal(elapsedSeconds(1000, null, 24500), 23)
+  assert.equal(elapsedSeconds(1000, new Date(5000).toISOString()), 4)
+  assert.equal(elapsedSeconds(1000, new Date(15000).toISOString()), 14)
 })
 
 test('model sync uses pagination and public specs, filters by task and applies new rates', async () => {

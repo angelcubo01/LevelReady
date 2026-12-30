@@ -1,6 +1,7 @@
 import type { Metadata } from 'next'
 import Script from 'next/script'
 import './levelready.css'
+import './workspace.css'
 
 export const metadata: Metadata = {
   applicationName: 'LevelReady',
